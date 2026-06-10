@@ -5,7 +5,7 @@
 for proj in shared/src iothub/device/src iothub/service/src; do
     if [ -d "/sdk/$proj" ] && ls /sdk/$proj/*.csproj >/dev/null 2>&1; then
         cd /sdk/$proj
-        dotnet publish --no-dependencies --output /app/ --framework=netstandard2.0
+        dotnet publish --no-dependencies --output /app/ --framework=net10.0
         [ $? -eq 0 ] || { echo "publish $proj failed"; exit 1; }
     else
         echo "Skipping publish for $proj (no project found)"
