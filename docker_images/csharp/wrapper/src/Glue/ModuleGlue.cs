@@ -171,11 +171,9 @@ namespace IO.Swagger.Controllers
             MessageHandler handler = async (msg, context) =>
             {
                 string inputName = msg.InputName ?? "";
-                Console.WriteLine("Input message received on input: " + inputName + " with lock token " + msg.LockToken);
+                Console.WriteLine("Input message received on input: " + inputName);
                 var channel = GetOrCreateInputChannel(connectionId, inputName);
-                Console.WriteLine("Writing message received on input: " + inputName + " with lock token " + msg.LockToken);
                 await channel.Writer.WriteAsync(msg.GetBytes()).ConfigureAwait(false);
-                Console.WriteLine("Done writing message received on input: " + inputName + " with lock token " + msg.LockToken);
                 return MessageResponse.Completed;
             };
 

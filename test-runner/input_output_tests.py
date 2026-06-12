@@ -54,7 +54,6 @@ class InputOutputTests(object):
         await asyncio.sleep(sleep_time_for_listener_start)
         logger("friend future created")
 
-        logger("unrelated test, test mod sending output event with payload:" + str(payload["payload"]))
         await client.send_output_event(output_name_to_friend, payload)
         logger("message sent")
 
@@ -84,7 +83,6 @@ class InputOutputTests(object):
         )
         await asyncio.sleep(sleep_time_for_listener_start)
 
-        logger("unrelated test, friend mod sending output event with payload:" + str(payload["payload"]))
         await friend.send_output_event(output_name_to_test_client, payload)
 
         received_message = await test_input_future
@@ -119,21 +117,15 @@ class InputOutputTests(object):
         )
         await asyncio.sleep(sleep_time_for_listener_start)
 
-        logger("test mod sending output event with payload:" + str(payload["payload"]))
         await client.send_output_event(output_name_to_friend, payload)
 
         midpoint_message = await friend_input_future
         assert midpoint_message.body == payload
 
-        logger("received midpoint message's contents :" + str(midpoint_message.body["payload"]) + "|||| expected midpoint message's size :" + str(payload["payload"]))
-
-        logger("friend mod sending output event with payload:" + str(payload_2["payload"]))
         await friend.send_output_event(output_name_to_test_client, payload_2)
 
         received_message = await test_input_future
-        logger("received message's content :" + str(received_message.body["payload"]) + "|||| expected message's content :" + str(payload_2["payload"]))
-
-        assert received_message.body == payload_2 #here
+        assert received_message.body == payload_2
 
     @pytest.mark.it("Can send a message that gets routed to eventhub")
     async def test_inputoutput_module_output_routed_upstream(self, client, eventhub):
@@ -149,7 +141,6 @@ class InputOutputTests(object):
             eventhub.wait_for_next_event(client.device_id, expected=payload)
         )
 
-        logger("unrelated test, test mod sending output event with payload:" + str(payload["payload"]))
         await client.send_output_event(telemetry_output_name, payload)
 
         received_message = await received_message_future
