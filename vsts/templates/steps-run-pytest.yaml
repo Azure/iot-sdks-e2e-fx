@@ -7,6 +7,17 @@ parameters:
 steps:
 
 - bash: |
+    WAIT_SECONDS=$(( IOTHUB_E2E_EVENTHUB_READABLE_AFTER_UNIX_SECONDS - $(date +%s) ))
+    if [ "$WAIT_SECONDS" -gt 0 ]; then
+      echo "Waiting ${WAIT_SECONDS}s for the Event Hubs role assignments to apply."
+      sleep "$WAIT_SECONDS"
+    fi
+  displayName: 'Wait until telemetry can be read'
+  condition: and(succeeded(), ne(variables['skipTest'],'yes'), eq(variables['IOTHUB-E2E-LOCAL-AUTH-DISABLED'], 'true'))
+  env:
+    IOTHUB_E2E_EVENTHUB_READABLE_AFTER_UNIX_SECONDS: $(IOTHUB-E2E-EVENTHUB-READABLE-AFTER-UNIX-SECONDS)
+
+- bash: |
     rm -r ${HORTON_FRAMEWORKROOT}/results
     mkdir ${HORTON_FRAMEWORKROOT}/results &&
     source ${HORTON_FRAMEWORKROOT}/bin/activate_horton &&
@@ -17,6 +28,8 @@ steps:
   env:
     IOTHUB_E2E_CONNECTION_STRING: $(IOTHUB-E2E-CONNECTION-STRING)
     IOTHUB_E2E_EVENTHUB_CONNECTION_STRING: $(IOTHUB-E2E-EVENTHUB-CONNECTION-STRING)
+    IOTHUB_E2E_ACCESS_TOKEN: $(IOTHUB-E2E-ACCESS-TOKEN)
+    IOTHUB_E2E_EVENTHUB_ACCESS_TOKEN: $(IOTHUB-E2E-EVENTHUB-ACCESS-TOKEN)
     IOTHUB_E2E_REPO_ADDRESS: $(IOTHUB-E2E-REPO-ADDRESS)
     IOTHUB_E2E_REPO_USER: $(IOTHUB-E2E-REPO-USER)
     IOTHUB_E2E_REPO_PASSWORD: $(IOTHUB-E2E-REPO-PASSWORD)

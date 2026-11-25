@@ -230,7 +230,7 @@ try { New-AzIotTestEnvironment -NoDps -Permanent | Out-Null } catch { $Thrown = 
 Assert ("$Thrown" -match 'does not start with' -and $Stub.Calls.Count -eq 0) "permanent: a resource group under the cleanup prefix must be refused before any az call; got '$Thrown'."
 
 # A renderer that would point tests at the built-in endpoint is refused before anything is provisioned.
-foreach ($Renderer in 'New-AzIotPythonSDKE2ETestConfig', 'New-AzIotuAmqpE2ETestConfig', 'New-AzIotHortonTestConfig') {
+foreach ($Renderer in 'New-AzIotPythonSDKE2ETestConfig', 'New-AzIotuAmqpE2ETestConfig') {
     Reset-Stub
     $Failed = $false
     try {
@@ -266,7 +266,16 @@ try {
             New-AzIotCSDKE2ETestConfig -TestEnvInfo $RoundTripped -Target $Target -OutFile $File | Out-Null
             $Configs[$Target] = Get-Content -Raw $File
         }
-        [pscustomobject]@{ TelemetryEventHub = $RoundTripped.IotHub.TelemetryEventHub; EmptyTelemetryEventHub = $Empty.IotHub.TelemetryEventHub; Configs = $Configs }
+        $HortonConfigs = @{}
+        foreach ($Environment in @{ Name = 'routed'; Info = $RoundTripped }, @{ Name = 'built-in'; Info = $Empty }) {
+            $Environment.Info.ContainerRegistry = @([ContainerRegistryInfo]::new())
+            foreach ($Target in 'powershell', 'bash') {
+                $File = Join-Path $OutDir "horton-$($Environment.Name)-$Target"
+                New-AzIotHortonTestConfig -TestEnvInfo $Environment.Info -Target $Target -OutFile $File | Out-Null
+                $HortonConfigs["$($Environment.Name) $Target"] = Get-Content -Raw $File
+            }
+        }
+        [pscustomobject]@{ TelemetryEventHub = $RoundTripped.IotHub.TelemetryEventHub; EmptyTelemetryEventHub = $Empty.IotHub.TelemetryEventHub; Configs = $Configs; HortonConfigs = $HortonConfigs }
     } $TestEnvInfo $OutDir
 
     $Routed = $Rendered.TelemetryEventHub
@@ -283,6 +292,18 @@ try {
         )) {
             Assert ($Config -match $Expected) "config ($Target): no line matching $Expected."
         }
+
+        # Horton reads the routed Event Hub, and is told the hub takes only Microsoft Entra ID.
+        $Config = $Rendered.HortonConfigs["routed $Target"]
+        foreach ($Expected in @(
+            "IOTHUB_E2E_EVENTHUB_CONNECTION_STRING\W+Endpoint=sb://$([regex]::Escape($Routed.FullyQualifiedNamespace))/;EntityPath=telemetry`""
+            "IOTHUB_E2E_EVENTHUB_READABLE_AFTER_UNIX_SECONDS\W+$($Routed.ReadableAfterUnixSeconds)`""
+            'IOTHUB_E2E_LOCAL_AUTH_DISABLED\W+true"'
+        )) {
+            Assert ($Config -match $Expected) "horton config ($Target): no line matching $Expected."
+        }
+        $Config = $Rendered.HortonConfigs["built-in $Target"]
+        Assert ($Config -match 'IOTHUB_E2E_LOCAL_AUTH_DISABLED\W+false"' -and $Config -notmatch 'READABLE_AFTER') "horton config ($Target): a hub with local auth and no routed Event Hub must render local auth enabled and no readable-after time."
     }
 }
 finally {

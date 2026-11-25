@@ -112,6 +112,7 @@ async def wait_for_edgehub_cloud_connection():
 
     try:
         from azure.iot.hub import IoTHubRegistryManager
+        from entra_authorization import create_iothub_service_client
     except ImportError:
         print("azure-iot-hub not installed, skipping EdgeHub cloud readiness check")
         return
@@ -119,8 +120,8 @@ async def wait_for_edgehub_cloud_connection():
     max_attempts = 24
     retry_delay = 10  # seconds
 
-    registry_manager = IoTHubRegistryManager.from_connection_string(
-        settings.iothub.connection_string
+    registry_manager = create_iothub_service_client(
+        IoTHubRegistryManager, settings.iothub.connection_string
     )
 
     device_id = settings.test_module.device_id

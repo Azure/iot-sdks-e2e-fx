@@ -5,6 +5,7 @@ import time
 from ..abstract_iothub_apis import AbstractServiceApi
 from ..decorators import emulate_async
 from azure.iot.hub import IoTHubRegistryManager, models
+from entra_authorization import create_iothub_service_client
 from azure.core.exceptions import HttpResponseError
 
 
@@ -42,8 +43,8 @@ class ServiceApi(AbstractServiceApi):
 
     async def connect(self, service_connection_string):
         self.service_connection_string = service_connection_string
-        self.registry_manager = IoTHubRegistryManager.from_connection_string(
-            service_connection_string
+        self.registry_manager = create_iothub_service_client(
+            IoTHubRegistryManager, service_connection_string
         )
 
     async def disconnect(self):

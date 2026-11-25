@@ -6,6 +6,8 @@ import ast
 import datetime
 import threading
 from azure.eventhub.aio import EventHubConsumerClient
+from connection_string import connection_string_to_dictionary
+from entra_authorization import get_eventhub_async_credential
 from ..adapter_config import logger
 
 # The listener below talks to the IoT Hub built-in Event Hub endpoint. Transient
@@ -61,10 +63,23 @@ class EventHubApi:
         )
         self.received_events = asyncio.Queue()
 
-        # Create a consumer client for the IoT Hub's built-in Event Hub endpoint.
-        self.consumer_client = EventHubConsumerClient.from_connection_string(
-            self.eventhub_connection_string, consumer_group="$Default"
-        )
+        credential = get_eventhub_async_credential()
+        if credential:
+            # "Endpoint=sb://<namespace>/;EntityPath=<name>" of the Event Hub telemetry is routed to.
+            config = connection_string_to_dictionary(self.eventhub_connection_string)
+            self.consumer_client = EventHubConsumerClient(
+                fully_qualified_namespace=config["Endpoint"]
+                .replace("sb://", "")
+                .rstrip("/"),
+                eventhub_name=config["EntityPath"],
+                consumer_group="$Default",
+                credential=credential,
+            )
+        else:
+            # Create a consumer client for the IoT Hub's built-in Event Hub endpoint.
+            self.consumer_client = EventHubConsumerClient.from_connection_string(
+                self.eventhub_connection_string, consumer_group="$Default"
+            )
 
         await self.start_new_listener()
 

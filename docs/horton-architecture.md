@@ -110,6 +110,19 @@ The `build_and_test` stage uses `steps-load-test-config.yaml` at the start of ea
 | `IOTHUB-E2E-REPO-ADDRESS` | ACR login server hostname |
 | `IOTHUB-E2E-REPO-USER` | ACR username |
 | `IOTHUB-E2E-REPO-PASSWORD` | ACR password |
+| `IOTHUB-E2E-ACCESS-TOKEN` | Local auth disabled only: Microsoft Entra token for `https://iothubs.azure.net` |
+| `IOTHUB-E2E-EVENTHUB-ACCESS-TOKEN` | Local auth disabled only: Microsoft Entra token for `https://eventhubs.azure.net` |
+
+### Local authentication disabled
+
+`steps-create-azure-resources.yaml` takes `disable_local_auth` (default `false`; `gate-horton.yaml` sets it). When `true`:
+
+- The hub is created with `disableLocalAuth` (`New-AzIotTestEnvironment -DisableLocalAuth -RouteTelemetryToEventHub`). Its service APIs then take only Microsoft Entra ID, and device telemetry is routed to an Event Hub that takes only Microsoft Entra ID, since the built-in endpoint takes only shared access keys.
+- `IOTHUB-E2E-EVENTHUB-CONNECTION-STRING` names that Event Hub, without a key.
+- `steps-load-test-config.yaml` gets the two access tokens above with `iot hub sdk service connection`. That service connection creates the resources, so it holds IoT Hub Data Contributor on the hub and Azure Event Hubs Data Receiver on the Event Hub. The tokens are not refreshed, so a test job must end before they expire (usually after an hour or more).
+- `steps-run-pytest.yaml` waits until those role assignments apply (`IOTHUB-E2E-EVENTHUB-READABLE-AFTER-UNIX-SECONDS`).
+- Horton's service clients (`horton_helpers/src/entra_authorization.py`) use the tokens. The registry and service surfaces of every language run on `direct_rest`, because the language containers take only connection strings.
+- Devices and modules keep authenticating with their own keys or certificates, which `disableLocalAuth` does not affect.
 
 ---
 

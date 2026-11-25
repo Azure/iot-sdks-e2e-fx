@@ -14,6 +14,7 @@ import scenarios
 from packaging.version import Version
 from horton_logging import set_logger
 from horton_settings import settings, ObjectWithAdapter
+from entra_authorization import is_local_auth_disabled
 from fixtures import (  # noqa: F401
     eventhub,
     registry,
@@ -202,9 +203,12 @@ def add_service_settings():
 
 
 def adjust_surfaces_for_missing_implementations():
+    # With local authentication disabled, only the direct_rest service surfaces hold the
+    # Microsoft Entra token; the test containers take connection strings.
     if (
         settings.test_module.language
         not in runtime_capabilities.language_has_service_client
+        or is_local_auth_disabled()
     ):
         settings.registry.adapter_address = "direct_rest"
         settings.service.adapter_address = "direct_rest"

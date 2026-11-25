@@ -10,6 +10,8 @@ stages:
       vmImage: 'windows-latest'
     steps:
     - template: templates/steps-create-azure-resources.yaml
+      parameters:
+        disable_local_auth: true
 
 - stage: build_and_test
   dependsOn: setup

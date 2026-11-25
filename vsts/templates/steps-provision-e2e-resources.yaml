@@ -34,7 +34,7 @@ parameters:
     type: boolean
     default: false
   # Routes device telemetry to an Event Hub that accepts only Microsoft Entra ID. Needs configCmdlet
-  # New-AzIotCSDKE2ETestConfig, the only renderer that reads that Event Hub.
+  # New-AzIotCSDKE2ETestConfig or New-AzIotHortonTestConfig, the renderers that read that Event Hub.
   - name: routeTelemetryToEventHub
     type: boolean
     default: false

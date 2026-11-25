@@ -17,6 +17,7 @@ from azure.core.exceptions import (
     ServiceResponseError,
 )
 import connection_string
+from entra_authorization import create_iothub_service_client
 import time
 
 
@@ -68,11 +69,11 @@ class IoTHubServiceHelper:
         self.cn = connection_string.connection_string_to_sas_token(
             service_connection_string
         )
-        self.registry_manager = IoTHubRegistryManager.from_connection_string(
-            service_connection_string
+        self.registry_manager = create_iothub_service_client(
+            IoTHubRegistryManager, service_connection_string
         )
-        self.configuration_manager = IoTHubConfigurationManager.from_connection_string(
-            service_connection_string
+        self.configuration_manager = create_iothub_service_client(
+            IoTHubConfigurationManager, service_connection_string
         )
 
     def get_device_connection_string(self, device_id):

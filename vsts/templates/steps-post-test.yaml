@@ -35,6 +35,7 @@ steps:
   displayName: 'remove devices'
   env:
     IOTHUB_E2E_CONNECTION_STRING: $(IOTHUB-E2E-CONNECTION-STRING)
+    IOTHUB_E2E_ACCESS_TOKEN: $(IOTHUB-E2E-ACCESS-TOKEN)
   condition: and(always(), ne(variables['skipTest'],'yes'))
 
 - task: ms.vss-governance-buildtask.governance-build-task-component-detection.ComponentGovernanceComponentDetection@0

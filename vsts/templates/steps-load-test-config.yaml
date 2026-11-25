@@ -1,6 +1,12 @@
 # Downloads the test_config artifact published by steps-create-azure-resources.yaml
 # and sets pipeline variables so that existing templates using $(IOTHUB-E2E-CONNECTION-STRING),
 # $(IOTHUB-E2E-REPO-ADDRESS), etc. continue to work without modification.
+#
+# When the hub has local authentication disabled, it also sets IOTHUB-E2E-ACCESS-TOKEN and
+# IOTHUB-E2E-EVENTHUB-ACCESS-TOKEN: Microsoft Entra tokens of the service connection that created
+# the hub, which holds IoT Hub Data Contributor on it and Azure Event Hubs Data Receiver on the
+# Event Hub telemetry is routed to. Otherwise they are not set, and the tests use the shared access
+# keys of the connection strings.
 
 steps:
 - download: current
@@ -15,4 +21,20 @@ steps:
     echo "##vso[task.setvariable variable=IOTHUB-E2E-REPO-ADDRESS]${IOTHUB_E2E_REPO_ADDRESS}"
     echo "##vso[task.setvariable variable=IOTHUB-E2E-REPO-USER]${IOTHUB_E2E_REPO_USER}"
     echo "##vso[task.setvariable variable=IOTHUB-E2E-REPO-PASSWORD;issecret=true]${IOTHUB_E2E_REPO_PASSWORD}"
+    echo "##vso[task.setvariable variable=IOTHUB-E2E-LOCAL-AUTH-DISABLED]${IOTHUB_E2E_LOCAL_AUTH_DISABLED:-false}"
+    echo "##vso[task.setvariable variable=IOTHUB-E2E-EVENTHUB-READABLE-AFTER-UNIX-SECONDS]${IOTHUB_E2E_EVENTHUB_READABLE_AFTER_UNIX_SECONDS:-0}"
   displayName: Load test environment variables
+
+- task: AzureCLI@2
+  displayName: Get Microsoft Entra access tokens
+  condition: and(succeeded(), eq(variables['IOTHUB-E2E-LOCAL-AUTH-DISABLED'], 'true'))
+  inputs:
+    azureSubscription: 'iot hub sdk service connection'
+    scriptType: 'bash'
+    scriptLocation: 'inlineScript'
+    inlineScript: |
+      set -e
+      IOTHUB_TOKEN=$(az account get-access-token --resource https://iothubs.azure.net --query accessToken -o tsv)
+      EVENTHUB_TOKEN=$(az account get-access-token --resource https://eventhubs.azure.net --query accessToken -o tsv)
+      echo "##vso[task.setvariable variable=IOTHUB-E2E-ACCESS-TOKEN;issecret=true]${IOTHUB_TOKEN}"
+      echo "##vso[task.setvariable variable=IOTHUB-E2E-EVENTHUB-ACCESS-TOKEN;issecret=true]${EVENTHUB_TOKEN}"
