@@ -28,21 +28,24 @@ def _build_iothub_amqp_endpoint(config):
     return endpoint
 
 
+IOTHUB_TOKEN_SCOPE = "https://iothubs.azure.net/.default"
+
+
 def _build_iothub_entra_auth(host_name, credential):
     """
-    CBS authorization with a Microsoft Entra token, as the .NET service SDK sends it: type
-    "Bearer", token "Bearer <access token>", for the hub host.
+    CBS authorization with a Microsoft Entra token, as azure-iot-hub (IoTHubAmqpClientTokenAuth)
+    sends it: type "bearer", token "Bearer <access token>", audience the token scope.
     """
 
     async def get_token():
-        access_token = credential.get_token("https://iothubs.azure.net/.default")
+        access_token = credential.get_token(IOTHUB_TOKEN_SCOPE)
         return AccessToken("Bearer " + access_token.token, access_token.expires_on)
 
     return uamqp.authentication.JWTTokenAsync(
-        audience=host_name,
+        audience=IOTHUB_TOKEN_SCOPE,
         uri="amqps://" + host_name,
         get_token=get_token,
-        token_type=b"Bearer",
+        token_type=b"bearer",
     )
 
 
