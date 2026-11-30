@@ -115,3 +115,5 @@ if ($Problems.Count -gt 0) {
     exit 1
 }
 Write-Host "OK: .NET SDK e2e test configuration."
+# The stubbed az leaves LASTEXITCODE at 1 after its scripted failures; GitHub's pwsh step exits with it.
+exit 0

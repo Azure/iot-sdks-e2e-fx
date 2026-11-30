@@ -313,3 +313,5 @@ if ($Problems.Count -gt 0) {
     exit 1
 }
 Write-Host "OK: MQTT v5 test environment."
+# The stubbed az leaves LASTEXITCODE at 1 after its scripted failures; GitHub's pwsh step exits with it.
+exit 0
