@@ -350,10 +350,11 @@ function Find-Call($Run, [scriptblock]$Predicate) {
 
 # The resource types whose api-versions were checked before the resource group was created.
 function Get-CheckedArmApiVersions($Run) {
-    $Group = Find-Call $Run { param($j) $j -match '^group create|^rest --method PUT \S+/resourcegroups/[^/]+\?' }
+    $Group = Find-Call $Run { param($j) $j -match '^rest --method PUT --url \S+/resourcegroups/[^/]+\?' }
+    if ($Group -lt 0) { return @('no resource group create found') }
     @(for ($i = 0; $i -lt $Run.Calls.Count; $i++) {
         if (($Run.Calls[$i].argv -join ' ') -match '^rest --method GET --url https://([^/]+)/subscriptions/[^/]+/providers/([^?]+)\?api-version=(\S+) ') {
-            if ($Group -ge 0 -and $i -gt $Group) { "late:$($Matches[2])" } else { "$($Matches[1])/$($Matches[2])@$($Matches[3])" }
+            if ($i -gt $Group) { "late:$($Matches[2])" } else { "$($Matches[1])/$($Matches[2])@$($Matches[3])" }
         }
     })
 }
