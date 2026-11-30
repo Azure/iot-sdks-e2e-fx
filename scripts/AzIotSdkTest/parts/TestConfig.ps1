@@ -570,7 +570,8 @@ function New-AzIotHortonTestConfig {
 
     When the hub routes telemetry to an Event Hub (New-AzIotTestEnvironment -RouteTelemetryToEventHub),
     IOTHUB_E2E_EVENTHUB_CONNECTION_STRING names that Event Hub, without a key, and
-    IOTHUB_E2E_EVENTHUB_READABLE_AFTER_UNIX_SECONDS says when its readers' roles apply. When the hub
+    IOTHUB_E2E_EVENTHUB_READABLE_AFTER_UNIX_SECONDS says when its readers' roles apply, and
+    IOTHUB_E2E_EVENTHUB_CONSUMER_GROUPS lists its consumer groups other than $Default. When the hub
     has local authentication disabled, IOTHUB_E2E_LOCAL_AUTH_DISABLED is "true": the pipeline then
     passes Microsoft Entra access tokens to the tests.
 
@@ -620,6 +621,11 @@ function New-AzIotHortonTestConfig {
     if ($null -ne $TelemetryEventHub) {
         $Values['IOTHUB_E2E_EVENTHUB_CONNECTION_STRING'] = $TelemetryEventHub.GetConnectionString()
         $Values['IOTHUB_E2E_EVENTHUB_READABLE_AFTER_UNIX_SECONDS'] = $TelemetryEventHub.ReadableAfterUnixSeconds
+        # $Default is left out: the rendered double-quoted value would expand it.
+        $ConsumerGroups = @($TelemetryEventHub.ConsumerGroups | ?{ $_ -and $_ -ne '$Default' })
+        if ($ConsumerGroups.Count -gt 0) {
+            $Values['IOTHUB_E2E_EVENTHUB_CONSUMER_GROUPS'] = $ConsumerGroups -join ','
+        }
     }
 
     if ($Target -eq "powershell") {

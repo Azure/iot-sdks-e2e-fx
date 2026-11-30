@@ -2,11 +2,14 @@
 # and sets pipeline variables so that existing templates using $(IOTHUB-E2E-CONNECTION-STRING),
 # $(IOTHUB-E2E-REPO-ADDRESS), etc. continue to work without modification.
 #
-# When the hub has local authentication disabled, it also sets IOTHUB-E2E-ACCESS-TOKEN and
-# IOTHUB-E2E-EVENTHUB-ACCESS-TOKEN: Microsoft Entra tokens of the service connection that created
-# the hub, which holds IoT Hub Data Contributor on it and Azure Event Hubs Data Receiver on the
-# Event Hub telemetry is routed to. Otherwise they are not set, and the tests use the shared access
-# keys of the connection strings.
+# It also sets Microsoft Entra tokens of the service connection that created the hub, which holds
+# IoT Hub Data Contributor on it and Azure Event Hubs Data Receiver on the Event Hub telemetry is
+# routed to: IOTHUB-E2E-ACCESS-TOKEN when the hub has local authentication disabled, and
+# IOTHUB-E2E-EVENTHUB-ACCESS-TOKEN when telemetry is routed to that Event Hub. Without them, the
+# tests use the shared access keys of the connection strings.
+#
+# IOTHUB-E2E-EVENTHUB-CONSUMER-GROUP gives each parallel job of a phase one of that Event Hub's
+# consumer groups, by job position; unset, the tests read with $Default.
 
 steps:
 - download: current
@@ -22,19 +25,36 @@ steps:
     echo "##vso[task.setvariable variable=IOTHUB-E2E-REPO-USER]${IOTHUB_E2E_REPO_USER}"
     echo "##vso[task.setvariable variable=IOTHUB-E2E-REPO-PASSWORD;issecret=true]${IOTHUB_E2E_REPO_PASSWORD}"
     echo "##vso[task.setvariable variable=IOTHUB-E2E-LOCAL-AUTH-DISABLED]${IOTHUB_E2E_LOCAL_AUTH_DISABLED:-false}"
+    # Rendered only when telemetry is routed to an Event Hub that takes only Microsoft Entra ID.
+    if [ -n "${IOTHUB_E2E_EVENTHUB_READABLE_AFTER_UNIX_SECONDS}" ]; then
+      echo "##vso[task.setvariable variable=IOTHUB-E2E-TELEMETRY-EVENTHUB-ROUTED]true"
+    fi
     echo "##vso[task.setvariable variable=IOTHUB-E2E-EVENTHUB-READABLE-AFTER-UNIX-SECONDS]${IOTHUB_E2E_EVENTHUB_READABLE_AFTER_UNIX_SECONDS:-0}"
+    IFS=',' read -ra CONSUMER_GROUPS <<< "${IOTHUB_E2E_EVENTHUB_CONSUMER_GROUPS}"
+    if [ "${#CONSUMER_GROUPS[@]}" -gt 0 ]; then
+      CONSUMER_GROUP="${CONSUMER_GROUPS[$(( (${SYSTEM_JOBPOSITIONINPHASE:-1} - 1) % ${#CONSUMER_GROUPS[@]} ))]}"
+      echo "Reading telemetry with consumer group ${CONSUMER_GROUP}."
+      echo "##vso[task.setvariable variable=IOTHUB-E2E-EVENTHUB-CONSUMER-GROUP]${CONSUMER_GROUP}"
+    fi
   displayName: Load test environment variables
 
 - task: AzureCLI@2
   displayName: Get Microsoft Entra access tokens
-  condition: and(succeeded(), eq(variables['IOTHUB-E2E-LOCAL-AUTH-DISABLED'], 'true'))
+  condition: and(succeeded(), or(eq(variables['IOTHUB-E2E-LOCAL-AUTH-DISABLED'], 'true'), eq(variables['IOTHUB-E2E-TELEMETRY-EVENTHUB-ROUTED'], 'true')))
   inputs:
     azureSubscription: 'iot hub sdk service connection'
     scriptType: 'bash'
     scriptLocation: 'inlineScript'
     inlineScript: |
       set -e
-      IOTHUB_TOKEN=$(az account get-access-token --resource https://iothubs.azure.net --query accessToken -o tsv)
-      EVENTHUB_TOKEN=$(az account get-access-token --resource https://eventhubs.azure.net --query accessToken -o tsv)
-      echo "##vso[task.setvariable variable=IOTHUB-E2E-ACCESS-TOKEN;issecret=true]${IOTHUB_TOKEN}"
-      echo "##vso[task.setvariable variable=IOTHUB-E2E-EVENTHUB-ACCESS-TOKEN;issecret=true]${EVENTHUB_TOKEN}"
+      if [ "${IOTHUB_E2E_LOCAL_AUTH_DISABLED}" = "true" ]; then
+        IOTHUB_TOKEN=$(az account get-access-token --resource https://iothubs.azure.net --query accessToken -o tsv)
+        echo "##vso[task.setvariable variable=IOTHUB-E2E-ACCESS-TOKEN;issecret=true]${IOTHUB_TOKEN}"
+      fi
+      if [ "${IOTHUB_E2E_TELEMETRY_EVENTHUB_ROUTED}" = "true" ]; then
+        EVENTHUB_TOKEN=$(az account get-access-token --resource https://eventhubs.azure.net --query accessToken -o tsv)
+        echo "##vso[task.setvariable variable=IOTHUB-E2E-EVENTHUB-ACCESS-TOKEN;issecret=true]${EVENTHUB_TOKEN}"
+      fi
+  env:
+    IOTHUB_E2E_LOCAL_AUTH_DISABLED: $(IOTHUB-E2E-LOCAL-AUTH-DISABLED)
+    IOTHUB_E2E_TELEMETRY_EVENTHUB_ROUTED: $(IOTHUB-E2E-TELEMETRY-EVENTHUB-ROUTED)

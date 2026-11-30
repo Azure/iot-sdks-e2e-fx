@@ -21,10 +21,18 @@ IOTHUB_ACCESS_TOKEN_VARIABLE = "IOTHUB_E2E_ACCESS_TOKEN"
 EVENTHUB_ACCESS_TOKEN_VARIABLE = "IOTHUB_E2E_EVENTHUB_ACCESS_TOKEN"
 
 
-def _read_access_token(variable_name):
-    token = os.environ.get(variable_name, "")
+def read_pipeline_variable(variable_name):
+    """Returns environment variable variable_name, or None when it is empty or not set."""
+    value = os.environ.get(variable_name, "")
     # Azure Pipelines leaves the macro, e.g. "$(IOTHUB-E2E-ACCESS-TOKEN)", when it is not set.
-    if not token or token.startswith("$("):
+    if not value or value.startswith("$("):
+        return None
+    return value
+
+
+def _read_access_token(variable_name):
+    token = read_pipeline_variable(variable_name)
+    if not token:
         return None
     payload = token.split(".")[1]
     payload += "=" * (-len(payload) % 4)

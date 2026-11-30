@@ -299,11 +299,12 @@ try {
             "IOTHUB_E2E_EVENTHUB_CONNECTION_STRING\W+Endpoint=sb://$([regex]::Escape($Routed.FullyQualifiedNamespace))/;EntityPath=telemetry`""
             "IOTHUB_E2E_EVENTHUB_READABLE_AFTER_UNIX_SECONDS\W+$($Routed.ReadableAfterUnixSeconds)`""
             'IOTHUB_E2E_LOCAL_AUTH_DISABLED\W+true"'
+            'IOTHUB_E2E_EVENTHUB_CONSUMER_GROUPS\W+e2e-0"'
         )) {
             Assert ($Config -match $Expected) "horton config ($Target): no line matching $Expected."
         }
         $Config = $Rendered.HortonConfigs["built-in $Target"]
-        Assert ($Config -match 'IOTHUB_E2E_LOCAL_AUTH_DISABLED\W+false"' -and $Config -notmatch 'READABLE_AFTER') "horton config ($Target): a hub with local auth and no routed Event Hub must render local auth enabled and no readable-after time."
+        Assert ($Config -match 'IOTHUB_E2E_LOCAL_AUTH_DISABLED\W+false"' -and $Config -notmatch 'READABLE_AFTER|CONSUMER_GROUPS') "horton config ($Target): a hub with local auth and no routed Event Hub must render local auth enabled and no readable-after time or consumer groups."
     }
 }
 finally {
