@@ -1,4 +1,11 @@
 name: $(BuildID)_$(BuildDefinitionName)_$(SourceBranchName)
+parameters:
+# Queue with false to run the same suites against a hub that takes shared access keys.
+- name: disable_local_auth
+  displayName: Create the hub with local authentication disabled
+  type: boolean
+  default: true
+
 variables:
   Horton.FrameworkRoot: $(Build.SourcesDirectory)
 
@@ -11,7 +18,7 @@ stages:
     steps:
     - template: templates/steps-create-azure-resources.yaml
       parameters:
-        disable_local_auth: true
+        disable_local_auth: ${{ parameters.disable_local_auth }}
 
 - stage: build_and_test
   dependsOn: setup
