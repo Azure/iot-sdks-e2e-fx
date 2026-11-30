@@ -239,6 +239,23 @@ foreach ($Renderer in 'New-AzIotPythonSDKE2ETestConfig', 'New-AzIotuAmqpE2ETestC
     Assert ($Failed -and $Stub.Calls.Count -eq 0) "renderer-check: $Renderer with -RouteTelemetryToEventHub should fail before any az call."
 }
 
+# The Horton renderer gets a container registry for its test containers.
+$EnvironmentArguments = & $Module {
+    $Original = ${function:New-AzIotTestEnvironment}
+    $script:CapturedEnvironmentArguments = $null
+    ${function:script:New-AzIotTestEnvironment} = { $script:CapturedEnvironmentArguments = "$args"; throw 'stub: provisioning skipped' }
+    try {
+        foreach ($Renderer in 'New-AzIotHortonTestConfig', 'New-AzIotCSDKE2ETestConfig') {
+            try { New-AzIotE2ETestEnvironmentAndConfig -ResourceGroup StubRg -RouteTelemetryToEventHub -ConfigCmdlet $Renderer -OutFile (Join-Path ([IO.Path]::GetTempPath()) 'unused.ps1') | Out-Null } catch { }
+            @{ $Renderer = $script:CapturedEnvironmentArguments }
+        }
+    } finally {
+        ${function:script:New-AzIotTestEnvironment} = $Original
+    }
+}
+Assert ($EnvironmentArguments[0]['New-AzIotHortonTestConfig'] -match '-AddContainerRegistry') "container-registry: New-AzIotHortonTestConfig must provision a container registry; got '$($EnvironmentArguments[0]['New-AzIotHortonTestConfig'])'."
+Assert ($EnvironmentArguments[1]['New-AzIotCSDKE2ETestConfig'] -and $EnvironmentArguments[1]['New-AzIotCSDKE2ETestConfig'] -notmatch '-AddContainerRegistry') "container-registry: New-AzIotCSDKE2ETestConfig must not provision a container registry; got '$($EnvironmentArguments[1]['New-AzIotCSDKE2ETestConfig'])'."
+
 # The test environment round-trips through JSON, and the C config reads the routed Event Hub. Run
 # in the module's scope, where its classes are visible.
 $OutDir = Join-Path ([IO.Path]::GetTempPath()) "telemetry-test-$([guid]::NewGuid().ToString('N'))"

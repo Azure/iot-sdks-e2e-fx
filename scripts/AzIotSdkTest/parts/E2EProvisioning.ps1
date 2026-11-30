@@ -103,6 +103,10 @@ function New-AzIotE2ETestEnvironmentAndConfig {
         RouteTelemetryToEventHub = $RouteTelemetryToEventHub
         TelemetryEventHubConsumerGroups = $TelemetryEventHubConsumerGroups
     }
+    # Horton builds and deploys its test containers through a container registry.
+    if ($Renderer.Name -eq 'New-AzIotHortonTestConfig') {
+        $EnvironmentArguments['AddContainerRegistry'] = $true
+    }
     # Passed only when asked for: master has no -EnableADU, and passing it anyway would fail callers
     # that never wanted ADU with a parameter-binding error.
     if ($EnableADU -ne 'None') {
