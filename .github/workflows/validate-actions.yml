@@ -48,6 +48,14 @@ jobs:
         shell: pwsh
         run: ./tests/Test-Mqttv5Provisioning.ps1
 
+      - name: Test ARM request retry and api-version check
+        shell: pwsh
+        run: ./tests/Test-ArmRequestRetry.ps1
+
+      - name: Test .NET SDK e2e test configuration
+        shell: pwsh
+        run: ./tests/Test-NetSdkE2ETestConfig.ps1
+
       - name: Test leftover resource group cleanup
         shell: pwsh
         run: ./tests/Test-ResourceGroupCleanup.ps1

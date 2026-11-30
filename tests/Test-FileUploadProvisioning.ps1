@@ -348,6 +348,16 @@ function Find-Call($Run, [scriptblock]$Predicate) {
     return -1
 }
 
+# The resource types whose api-versions were checked before the resource group was created.
+function Get-CheckedArmApiVersions($Run) {
+    $Group = Find-Call $Run { param($j) $j -match '^group create|^rest --method PUT \S+/resourcegroups/[^/]+\?' }
+    @(for ($i = 0; $i -lt $Run.Calls.Count; $i++) {
+        if (($Run.Calls[$i].argv -join ' ') -match '^rest --method GET --url https://([^/]+)/subscriptions/[^/]+/providers/([^?]+)\?api-version=(\S+) ') {
+            if ($Group -ge 0 -and $i -gt $Group) { "late:$($Matches[2])" } else { "$($Matches[1])/$($Matches[2])@$($Matches[3])" }
+        }
+    })
+}
+
 function Assert-FileUploadState($Run) {
     $Default = $Run.Hub.properties.storageEndpoints.'$default'
     Assert ($Default.containerName -eq 'iothubuploads') "$($Run.Name): hub storageEndpoints.`$default.containerName is '$($Default.containerName)'."
@@ -369,6 +379,8 @@ try {
     Assert ($HubPut -ge 0 -and $Link -gt $HubPut) "cert-mgmt: hub PUT ($HubPut) must precede the ADR link ($Link)."
     Assert ($Storage -ge 0 -and $Storage -lt $HubPut -and $Container -lt $HubPut) "cert-mgmt: storage account ($Storage) and container ($Container) must be created before the hub PUT ($HubPut)."
     Assert ((Find-Call $Run { param($j) $j -match '^iot hub update' }) -lt 0) "cert-mgmt: 'az iot hub update' must not be called."
+    $Checked = (Get-CheckedArmApiVersions $Run) -join ' '
+    Assert ($Checked -eq 'management.azure.com/Microsoft.Devices/IotHubs@2026-06-01-preview management.azure.com/Microsoft.DeviceRegistry/namespaces@2026-11-01-preview eastus2euap.management.azure.com/Microsoft.Devices/provisioningServices@2026-03-01-preview') "cert-mgmt: api-versions checked before the resource group: '$Checked'."
     if ($HubPut -ge 0) {
         $Body = $Run.Calls[$HubPut].body | ConvertFrom-Json
         $Default = $Body.properties.storageEndpoints.'$default'
@@ -407,6 +419,7 @@ try {
     )
     Assert (($Updates -join "`n") -ceq ($Expected -join "`n")) "no-cert-mgmt: 'az iot hub update' calls differ:`n  got:      $($Updates -join "`n            ")`n  expected: $($Expected -join "`n            ")"
     Assert ((Find-Call $Run { param($j) $j -match '^rest .*/IotHubs/' }) -lt 0) "no-cert-mgmt: the hub must not be written through ARM."
+    Assert (@(Get-CheckedArmApiVersions $Run).Count -eq 0) "no-cert-mgmt: no preview api-version is used, so none may be checked: $((Get-CheckedArmApiVersions $Run) -join ' ')"
     Assert ((Find-Call $Run { param($j) $j -match '^iot hub create' }) -lt (Find-Call $Run { param($j) $j -match '^storage account create' })) "no-cert-mgmt: storage must still be created after the hub."
     Assert-FileUploadState $Run
     Assert ((Find-Call $Run { param($j) $j -match '--disable-local-auth|--auth-type|--authentication-type|^role assignment' }) -lt 0) "no-cert-mgmt: local auth must stay on by default."
@@ -416,6 +429,8 @@ try {
     $Run = Invoke-Scenario 'no-cert-mgmt-disable-local-auth'
     Assert ($Run.ExitCode -eq 0) "no-cert-mgmt-disable-local-auth: provisioning exited $($Run.ExitCode): $(($Run.Output -split "`n" | Select-String 'ERROR|Exception' | Select-Object -First 4) -join ' | ')"
     Assert ((Find-Call $Run { param($j) $j -match '^iot hub create .*--disable-local-auth true' }) -ge 0) "no-cert-mgmt-disable-local-auth: 'az iot hub create' must pass --disable-local-auth true."
+    $Checked = (Get-CheckedArmApiVersions $Run) -join ' '
+    Assert ($Checked -eq 'eastus2euap.management.azure.com/Microsoft.Devices/provisioningServices@2026-03-01-preview') "no-cert-mgmt-disable-local-auth: api-versions checked before the resource group: '$Checked'."
     $DpsPut = Find-Call $Run { param($j) $j -match '^rest --method PUT .*/provisioningServices/stubdps\?' }
     Assert ($DpsPut -ge 0 -and ($Run.Calls[$DpsPut].body | ConvertFrom-Json).identity.type -eq 'SystemAssigned') "no-cert-mgmt-disable-local-auth: the DPS must be created with a system-assigned identity."
     $CallerGrant = Find-Call $Run { param($j) $j -match "^role assignment create --assignee-object-id caller-oid --assignee-principal-type ServicePrincipal --role 4fc6c259-987e-4a07-842e-c321cc9d413f --scope /subscriptions/.*/iothubs/stubhub " }

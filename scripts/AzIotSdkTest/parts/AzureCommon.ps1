@@ -74,7 +74,8 @@ function Invoke-WithRetry {
     it where one error code covers both a transient and a permanent condition.
 
     .PARAMETER RetryOnPattern
-    Regex matched against stderr. Only matching failures are retried.
+    Regex matched against stderr. Only matching failures are retried, plus throttling
+    ($script:ArmThrottlingPattern), which is retried whatever the pattern.
 
     .PARAMETER MaxAttempts
     Total attempts, including the first.
@@ -138,7 +139,7 @@ function Invoke-WithRetry {
             # Windows PowerShell 5.1 under 'Stop' throws the first native stderr line instead of
             # writing it to $StdErrFile, so the error text can be in $Caught alone.
             $FailureText = (@($StdErr, $Caught) | ?{ $_ }) -join "`n"
-            $IsRetryable = $FailureText -match $RetryOnPattern
+            $IsRetryable = ($FailureText -match $RetryOnPattern) -or ($FailureText -match $script:ArmThrottlingPattern)
             # A service can reuse one error code for both a transient condition and a permanent one.
             # Where it does, -StopOnPattern tells the permanent case apart and wins over the retry
             # pattern, so a failure that cannot succeed is reported at once instead of after the
@@ -164,6 +165,11 @@ function Invoke-WithRetry {
                 return $null
             }
 
+            # A failure thrown rather than written to stderr (Invoke-AzRest) is otherwise only
+            # shown on the last attempt.
+            if ($null -ne $Caught -and [string]::IsNullOrWhiteSpace($StdErr)) {
+                Write-Host $Caught.ToString()
+            }
             Write-Host "`"$Step`" hit a transient error; retrying in $Delay seconds."
             Start-Sleep -Seconds $Delay
             $Delay = $Delay * 2
@@ -338,6 +344,8 @@ function Invoke-AzRest {
     task an inline body is re-quoted by the shell and arrives malformed. Every ARM call in this
     module therefore writes a temp file first, and this collapses that boilerplate into one place.
 
+    A throttled call (429) is retried with backoff, up to $script:ArmThrottlingMaxAttempts attempts.
+
     .PARAMETER Method
     HTTP method. Defaults to GET, which takes no body.
 
@@ -352,8 +360,8 @@ function Invoke-AzRest {
 
     .PARAMETER AllowFailure
     Return $null instead of stopping when the call fails. Used for existence and state probes, where
-    a failure is an answer rather than an error; stderr is suppressed in that case only, so that
-    callers wrapping this in Invoke-WithRetry can still see -- and match on -- a real error.
+    a failure is an answer rather than an error. Without it, a failure throws with the error az wrote,
+    so that callers wrapping this in Invoke-WithRetry can still see -- and match on -- a real error.
     #>
     param(
         [string]$Method = "GET",
@@ -395,11 +403,41 @@ function Invoke-AzRest {
                 return $null
             }
         } else {
-            $Response = az @Arguments
-            if ($LASTEXITCODE -ne 0) {
+            # Throttling is retried here, not just by callers that wrap this in Invoke-WithRetry:
+            # most calls are not wrapped, and a throttled read fails a run as surely as a write.
+            # Every call this module makes is idempotent (GET, PUT, PATCH, DELETE, POST listkeys).
+            $Delay = $script:ArmThrottlingInitialDelaySeconds
+            for ($Attempt = 1; ; $Attempt++) {
+                $StdErrFile = New-TempFile
+                # Windows PowerShell 5.1 turns redirected native stderr into a terminating error
+                # under 'Stop', which would end the call before its exit code is seen.
+                $CallerErrorActionPreference = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    $Response = az @Arguments 2>$StdErrFile
+                    $ExitCode = $LASTEXITCODE
+                    $StdErr = "$(Get-Content -Path $StdErrFile -Raw -ErrorAction SilentlyContinue)".Trim()
+                }
+                finally {
+                    $ErrorActionPreference = $CallerErrorActionPreference
+                    Remove-Item -Path $StdErrFile -ErrorAction SilentlyContinue
+                }
+                if ($ExitCode -eq 0) {
+                    if ($StdErr) { Write-Host $StdErr }
+                    break
+                }
+                if ($Attempt -lt $script:ArmThrottlingMaxAttempts -and $StdErr -match $script:ArmThrottlingPattern) {
+                    Write-Host "`"$Method $Url`" was throttled; retrying in $Delay seconds. $StdErr"
+                    Start-Sleep -Seconds $Delay
+                    $Delay = $Delay * 2
+                    continue
+                }
                 # Throws rather than exits, so a call wrapped in Invoke-WithRetry can be retried;
-                # an unhandled throw still fails the run for every other caller.
-                Stop-OnError -Step "$Method $Url" -Throw
+                # an unhandled throw still fails the run for every other caller. The error text is
+                # in the exception, where Invoke-WithRetry and the callers that recover from a
+                # failure match it.
+                $global:LASTEXITCODE = $ExitCode
+                throw "ERROR: `"$Method $Url`" failed (exit code $ExitCode): $StdErr".Trim()
             }
         }
 
@@ -414,6 +452,45 @@ function Invoke-AzRest {
             if ($null -ne $File) {
                 Remove-Item -Path $File -ErrorAction SilentlyContinue
             }
+        }
+    }
+}
+
+function Assert-AzArmApiVersionAvailable {
+    <#
+    .SYNOPSIS
+    Fails unless ARM serves each resource type at the api-version this module calls it with.
+
+    .DESCRIPTION
+    Probed with a GET of the type's subscription-wide list, not read from 'az provider show': the
+    provider manifest omits preview api-versions ARM still serves (Microsoft.DeviceRegistry/namespaces
+    lists 2026-04-01 and 2025-10-01, and ARM serves 2026-11-02-preview too). Run before anything is
+    created, so an unavailable version -- a preview the subscription is not enabled for, an
+    unregistered provider, a mistyped override -- fails the run by name, leaving nothing behind.
+
+    .PARAMETER SubscriptionId
+    Subscription to probe.
+    .PARAMETER ResourceTypes
+    One hashtable per type: Type (e.g. 'Microsoft.Devices/IotHubs'), ApiVersion, and ArmHost, the host
+    the module calls the type through (default https://management.azure.com).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$SubscriptionId,
+        [Parameter(Mandatory = $true)][Hashtable[]]$ResourceTypes
+    )
+
+    foreach ($ResourceType in $ResourceTypes) {
+        $ArmHost = if ($ResourceType.ArmHost) { $ResourceType.ArmHost } else { "https://management.azure.com" }
+        $Url = "$ArmHost/subscriptions/$SubscriptionId/providers/$($ResourceType.Type)?api-version=$($ResourceType.ApiVersion)"
+        Write-Host "Checking that ARM serves $($ResourceType.Type) at api-version $($ResourceType.ApiVersion)."
+        try {
+            Invoke-WithRetry -Step "List $($ResourceType.Type)" -ThrowOnFailure -RetryOnPattern $script:ArmTransientPattern `
+                -MaxAttempts 3 -InitialDelaySeconds 10 -Command {
+                Invoke-AzRest -Url $Url
+            } | Out-Null
+        }
+        catch {
+            throw "$($ResourceType.Type) api-version $($ResourceType.ApiVersion) is not available on $ArmHost for subscription $SubscriptionId; check the provider registration, the subscription's preview access and any api-version override: $($_.Exception.Message)"
         }
     }
 }

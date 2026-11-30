@@ -19,7 +19,11 @@ function New-AzIotMqttv5TestEnvironment {
     Both get a system-assigned identity and are linked to a new ADR namespace with a certificate
     authority, as New-AzIotTestEnvironment -EnableCertificateManagement does.
 
-    Enrollments and devices are not created.
+    No devices are created, and no enrollments unless -DpsSymmKeyGroupEnrollmentDevices is given.
+
+    The ARM api-versions it creates resources with are checked first (see
+    Assert-AzArmApiVersionAvailable), so a subscription that is not enabled for one fails before the
+    resource group is created.
 
     .PARAMETER AzureLocation
     Azure location for the resources. Default is "eastus2euap".
@@ -49,6 +53,11 @@ function New-AzIotMqttv5TestEnvironment {
     Add-AzIotEventHubTelemetryRoute. Telemetry keeps going to the built-in endpoint too.
     .PARAMETER TelemetryEventHubConsumerGroups
     Consumer groups to create on that Event Hub besides $Default.
+    .PARAMETER DpsSymmKeyGroupEnrollmentDevices
+    Creates a symmetric-key enrollment group ('test-enrollment-sk-group') linked to the ADR certificate
+    policy, with this many device identities derived from its key, when greater than 0. Its devices
+    register with a certificate signing request and connect to the hub with the certificate issued.
+    Default is 0.
     .PARAMETER IotHubUnits
     Number of IoT Hub S1 units. Default is 1.
     .PARAMETER DataPlaneServicePrincipalIds
@@ -64,7 +73,7 @@ function New-AzIotMqttv5TestEnvironment {
     host names in IotHub.ServiceFqdn and IotHub.DeviceFqdn.
 
     .EXAMPLE
-    PS> $TestEnvInfo = New-AzIotMqttv5TestEnvironment -DisableLocalAuth -RouteTelemetryToEventHub -TelemetryEventHubConsumerGroups e2e-0, e2e-1
+    PS> $TestEnvInfo = New-AzIotMqttv5TestEnvironment -DisableLocalAuth -RouteTelemetryToEventHub -TelemetryEventHubConsumerGroups e2e-0, e2e-1 -DpsSymmKeyGroupEnrollmentDevices 1
     #>
     param(
         [string]$AzureLocation = "eastus2euap",
@@ -81,6 +90,7 @@ function New-AzIotMqttv5TestEnvironment {
         [switch]$DisableLocalAuth,
         [switch]$RouteTelemetryToEventHub,
         [string[]]$TelemetryEventHubConsumerGroups = @(),
+        [ValidateRange(0, 1000)][int]$DpsSymmKeyGroupEnrollmentDevices = 0,
         [ValidateRange(1, 200)][int]$IotHubUnits = 1,
         [string[]]$DataPlaneServicePrincipalIds = @(),
         [switch]$Permanent
@@ -98,8 +108,13 @@ function New-AzIotMqttv5TestEnvironment {
         }
     }
 
+    $RequiredArmApiVersions = @(
+        @{ Type = 'Microsoft.Devices/provisioningServices'; ApiVersion = $script:DpsControlPlaneApiVersion; ArmHost = Get-DpsArmHost -Location $AzureLocation }
+        @{ Type = 'Microsoft.Devices/IotHubs'; ApiVersion = $script:IotHubMqttv5ApiVersion }
+        @{ Type = 'Microsoft.DeviceRegistry/namespaces'; ApiVersion = $script:AdrApiVersion }
+    )
     $ResourceGroupContext = Initialize-AzIotTestResourceGroup -AzureLocation $AzureLocation -AzureSubscriptionId $AzureSubscriptionId `
-        -ResourceGroup $ResourceGroup -ResourceGroupTags $ResourceGroupTags -Permanent:$Permanent
+        -ResourceGroup $ResourceGroup -ResourceGroupTags $ResourceGroupTags -Permanent:$Permanent -RequiredArmApiVersions $RequiredArmApiVersions
     $AzureAccount = $ResourceGroupContext.AzureAccount
     $AzureSubscriptionId = $ResourceGroupContext.SubscriptionId
     $ResourceGroupId = "/subscriptions/$AzureSubscriptionId/resourceGroups/$ResourceGroup"
@@ -193,6 +208,15 @@ function New-AzIotMqttv5TestEnvironment {
     $TestEnvInfo.Dps.ResourceGroup = $ResourceGroup
     $TestEnvInfo.Dps.AdrPolicy = $AzureAdrPolicy
     Set-TestEnvironmentDpsInfo -DpsInfo $TestEnvInfo.Dps -Dps $AzureDps -ResourceGroup $ResourceGroup -DpsName $DpsName -LinkedIotHubFqdn $ServiceFqdn
+
+    if ($DpsSymmKeyGroupEnrollmentDevices -gt 0) {
+        $EnrollmentGroup = Add-DpsSymmetricKeyEnrollmentGroup -ResourceGroup $ResourceGroup -DpsName $DpsName `
+            -EnrollmentId "test-enrollment-sk-group" -AdrPolicy $AzureAdrPolicy
+        for ($i = 0; $i -lt $DpsSymmKeyGroupEnrollmentDevices; $i++) {
+            $EnrollmentGroup.AddIdentity("group-prov-sk-$i") | Out-Null
+        }
+        $TestEnvInfo.Dps.Enrollments.GroupSymmetricKey += $EnrollmentGroup
+    }
 
     return $TestEnvInfo
 }

@@ -162,6 +162,47 @@ function New-AzIotCSDKE2ETestConfig {
 }
 
 function New-AzIotNetSDKE2ETestConfig {
+    <#
+    .SYNOPSIS
+    Writes the environment variables the Azure IoT .NET SDK e2e tests read, as a bash or PowerShell
+    script, and returns its path.
+
+    .DESCRIPTION
+    For an MQTT v3 hub with local authentication enabled, writes the variables this function has
+    always written: IOTHUB_CONNECTION_STRING, the first IoT Hub X.509 device and DPS X.509 individual
+    enrollment (both required), a provisioning root CA (one is created if there is none), and the ADR
+    certificate policy names.
+
+    For a hub with local authentication disabled, or an MQTT v5 hub, writes only what the environment
+    has, for tests that call the hub with Microsoft Entra ID:
+      IOTHUB_HOSTNAME                     the hub's service host name.
+      IOTHUB_CONNECTION_STRING            only when local authentication is enabled.
+      IOT_DPS_GLOBAL_ENDPOINT, IOT_DPS_CONNECTION_STRING, IOT_DPS_ID_SCOPE
+      IOT_DPS_SYMM_KEY_GROUP_ENROLLMENT_ID, IOT_DPS_SYMM_KEY_GROUP_PRIMARY_KEY
+                                          the first symmetric-key enrollment group.
+      IOTHUB_E2E_X509_CERT_BASE64, IOTHUB_E2E_X509_PRIVATE_KEY_BASE64, IOTHUB_E2E_X509_THUMBPRINT
+                                          the first IoT Hub X.509 device.
+      IOT_DPS_INDIVIDUAL_X509_CERTIFICATE, IOT_DPS_INDIVIDUAL_X509_KEY, IOT_DPS_INDIVIDUAL_REGISTRATION_ID
+                                          the first DPS X.509 individual enrollment.
+      IOT_DPS_GROUP_X509_REGISTRATION_ID, IOT_DPS_GROUP_X509_CERTIFICATE, IOT_DPS_GROUP_X509_KEY
+                                          each identity of the first X.509 enrollment group, with
+                                          _<index>, and the first also without: its certificate chain
+                                          up to the root CA, and its PKCS#1 key, both base64 PEM.
+      PROVISIONING_ROOT_CERT, PROVISIONING_ROOT_CERT_KEY
+                                          the first root CA, if there is one.
+      ADR_CERT_MGMT_NAMESPACE_NAME, ADR_CERT_MGMT_CERTIFICATE_AUTHORITY_NAME, ADR_CERT_MGMT_POLICY_NAME
+                                          with certificate management.
+      AZURE_RESOURCE_GROUP
+    For an MQTT v5 hub every name ends in _MQTTV5 (e.g. IOT_DPS_GROUP_X509_KEY_0_MQTTV5), so that its
+    configuration can be loaded next to an MQTT v3 one: render each environment to its own file.
+
+    .PARAMETER TestEnvInfo
+    The environment, as returned by New-AzIotTestEnvironment or New-AzIotMqttv5TestEnvironment.
+    .PARAMETER Target
+    'bash' (default) or 'powershell'.
+    .PARAMETER OutFile
+    Path to write. Default is ./azure-iot-sdk-net-e2e-test-config.sh, or .ps1 for PowerShell.
+    #>
     param(
         [TestEnvironmentInfo]$TestEnvInfo = $null,
         [ValidateSet('powershell', 'bash')]
@@ -178,81 +219,166 @@ function New-AzIotNetSDKE2ETestConfig {
         }
     }
 
-    $IotHubDeviceCertificateBase64 = $(ConvertTo-Base64 -Content $TestEnvInfo.IotHub.Devices.X509Thumbprint[0].PrimaryCertificate.ToPem())
-    $IotHubDevicePrivateKeyBase64 = $(ConvertTo-Base64 -Content $TestEnvInfo.IotHub.Devices.X509Thumbprint[0].PrimaryCertificate.PrivateKey.ToPem())
-    $IotHubDeviceCertificateThumbprint = $($TestEnvInfo.IotHub.Devices.X509Thumbprint[0].PrimaryCertificate.GetThumbprint())
+    $IsMqttv5 = $TestEnvInfo.IotHub.ConnectionProfile -eq 'MqttV5'
+    if ($TestEnvInfo.IotHub.LocalAuthDisabled -or $IsMqttv5) {
+        $NameSuffix = if ($IsMqttv5) { '_MQTTV5' } else { '' }
+        $Values = Get-NetSdkE2ETestConfigValues -TestEnvInfo $TestEnvInfo -NameSuffix $NameSuffix
+    } else {
+        $Values = Get-NetSdkKeyedE2ETestConfigValues -TestEnvInfo $TestEnvInfo
+    }
 
-    $DpsCertificateBase64 = $(ConvertTo-Base64 -Content $TestEnvInfo.Dps.Enrollments.IndividualX509[0].Certificate.ToPem())
-    $DpsPrivateKeyBase64 = $(ConvertTo-Base64 -Content $TestEnvInfo.Dps.Enrollments.IndividualX509[0].Certificate.PrivateKey.ToPem())
-    $DpsRegistrationId = $($TestEnvInfo.Dps.Enrollments.IndividualX509[0].Id)
+    Set-FileContent -Path "$OutFile" -Content (ConvertTo-E2ETestConfigScript -Values $Values -Target $Target)
+
+    Write-Host "End-to-End test configuration written to $OutFile"
+
+    return $OutFile
+}
+
+function Get-NetSdkKeyedE2ETestConfigValues {
+    <#
+    .SYNOPSIS
+    The .NET e2e test configuration of an MQTT v3 hub with local authentication enabled, in the layout
+    the SDK repositories that test with keys read.
+    #>
+    param([TestEnvironmentInfo]$TestEnvInfo)
+
+    $IotHubDevice = $TestEnvInfo.IotHub.Devices.X509Thumbprint[0]
+    $DpsEnrollment = $TestEnvInfo.Dps.Enrollments.IndividualX509[0]
 
     # Root CA certificate for CSR/ADR tests (create one if not already present)
     if ($TestEnvInfo.Dps.RootCaCertificates.Count -eq 0) {
         $TestEnvInfo.Dps.AddRootCaCertificate() | Out-Null
     }
-    $DpsRootCACertificateBase64 = ConvertTo-Base64 -Content $($TestEnvInfo.Dps.RootCaCertificates[0].ToPem())
-    $DpsRootCAPrivateKeyBase64 = ConvertTo-Base64 -Content $($TestEnvInfo.Dps.RootCaCertificates[0].PrivateKey.ToPem())
 
-    # Symmetric key group enrollment (optional)
-    $SymmKeyGroupEnrollmentId = $null
-    $SymmKeyGroupPrimaryKey = $null
-    if ($TestEnvInfo.Dps.Enrollments.GroupSymmetricKey.Count -gt 0) {
-        $SymmKeyGroupEnrollmentId = $TestEnvInfo.Dps.Enrollments.GroupSymmetricKey[0].Id
-        $SymmKeyGroupPrimaryKey = $TestEnvInfo.Dps.Enrollments.GroupSymmetricKey[0].PrimaryKey
+    $Values = [ordered]@{
+        IOTHUB_CONNECTION_STRING = $TestEnvInfo.IotHub.ConnectionString
+        IOT_DPS_GLOBAL_ENDPOINT = $TestEnvInfo.Dps.DeviceFqdn
+        IOT_DPS_CONNECTION_STRING = $TestEnvInfo.Dps.ConnectionString
+        IOT_DPS_ID_SCOPE = $TestEnvInfo.Dps.IdScope
+        IOTHUB_E2E_X509_CERT_BASE64 = ConvertTo-Base64 -Content $IotHubDevice.PrimaryCertificate.ToPem()
+        IOTHUB_E2E_X509_PRIVATE_KEY_BASE64 = ConvertTo-Base64 -Content $IotHubDevice.PrimaryCertificate.PrivateKey.ToPem()
+        IOTHUB_E2E_X509_THUMBPRINT = $IotHubDevice.PrimaryCertificate.GetThumbprint()
+        IOT_DPS_INDIVIDUAL_X509_CERTIFICATE = ConvertTo-Base64 -Content $DpsEnrollment.Certificate.ToPem()
+        IOT_DPS_INDIVIDUAL_X509_KEY = ConvertTo-Base64 -Content $DpsEnrollment.Certificate.PrivateKey.ToPem()
+        IOT_DPS_INDIVIDUAL_REGISTRATION_ID = $DpsEnrollment.Id
+        PROVISIONING_ROOT_CERT = ConvertTo-Base64 -Content $TestEnvInfo.Dps.RootCaCertificates[0].ToPem()
+        PROVISIONING_ROOT_CERT_KEY = ConvertTo-Base64 -Content $TestEnvInfo.Dps.RootCaCertificates[0].PrivateKey.ToPem()
+        ADR_CERT_MGMT_NAMESPACE_NAME = $TestEnvInfo.AdrPolicy.NamespaceName
+        ADR_CERT_MGMT_CERTIFICATE_AUTHORITY_NAME = $TestEnvInfo.AdrPolicy.CertificateAuthorityName
+        ADR_CERT_MGMT_POLICY_NAME = $TestEnvInfo.AdrPolicy.CertificatePolicyName
     }
+    $SymmetricKeyGroup = @($TestEnvInfo.Dps.Enrollments.GroupSymmetricKey)[0]
+    if ($null -ne $SymmetricKeyGroup) {
+        if ($SymmetricKeyGroup.Id) { $Values['IOT_DPS_SYMM_KEY_GROUP_ENROLLMENT_ID'] = $SymmetricKeyGroup.Id }
+        if ($SymmetricKeyGroup.PrimaryKey) { $Values['IOT_DPS_SYMM_KEY_GROUP_PRIMARY_KEY'] = $SymmetricKeyGroup.PrimaryKey }
+    }
+    $Values['AZURE_RESOURCE_GROUP'] = $TestEnvInfo.AzureResourceGroup
+
+    return $Values
+}
+
+function Get-NetSdkE2ETestConfigValues {
+    <#
+    .SYNOPSIS
+    The .NET e2e test configuration of a hub with local authentication disabled, or of an MQTT v5 hub;
+    see New-AzIotNetSDKE2ETestConfig.
+
+    .PARAMETER NameSuffix
+    Appended to every name.
+    #>
+    param(
+        [TestEnvironmentInfo]$TestEnvInfo,
+        [string]$NameSuffix = ''
+    )
+
+    $IotHub = $TestEnvInfo.IotHub
+    $Dps = $TestEnvInfo.Dps
+    $Values = [ordered]@{}
+
+    $Values['IOTHUB_HOSTNAME'] = if ($IotHub.ServiceFqdn) { $IotHub.ServiceFqdn } else { Get-ConnectionStringHostName -ConnectionString $IotHub.ConnectionString }
+    if (-not $IotHub.LocalAuthDisabled) {
+        $Values['IOTHUB_CONNECTION_STRING'] = $IotHub.ConnectionString
+    }
+    $Values['IOT_DPS_GLOBAL_ENDPOINT'] = $Dps.DeviceFqdn
+    $Values['IOT_DPS_CONNECTION_STRING'] = $Dps.ConnectionString
+    $Values['IOT_DPS_ID_SCOPE'] = $Dps.IdScope
+
+    $SymmetricKeyGroup = @($Dps.Enrollments.GroupSymmetricKey)[0]
+    if ($null -ne $SymmetricKeyGroup) {
+        $Values['IOT_DPS_SYMM_KEY_GROUP_ENROLLMENT_ID'] = $SymmetricKeyGroup.Id
+        $Values['IOT_DPS_SYMM_KEY_GROUP_PRIMARY_KEY'] = $SymmetricKeyGroup.PrimaryKey
+    }
+
+    $IotHubDevice = @($IotHub.Devices.X509Thumbprint)[0]
+    if ($null -ne $IotHubDevice) {
+        $Values['IOTHUB_E2E_X509_CERT_BASE64'] = ConvertTo-Base64 -Content $IotHubDevice.PrimaryCertificate.ToPem()
+        $Values['IOTHUB_E2E_X509_PRIVATE_KEY_BASE64'] = ConvertTo-Base64 -Content $IotHubDevice.PrimaryCertificate.PrivateKey.ToPem()
+        $Values['IOTHUB_E2E_X509_THUMBPRINT'] = $IotHubDevice.PrimaryCertificate.GetThumbprint()
+    }
+
+    $DpsEnrollment = @($Dps.Enrollments.IndividualX509)[0]
+    if ($null -ne $DpsEnrollment) {
+        $Values['IOT_DPS_INDIVIDUAL_X509_CERTIFICATE'] = ConvertTo-Base64 -Content $DpsEnrollment.Certificate.ToPem()
+        $Values['IOT_DPS_INDIVIDUAL_X509_KEY'] = ConvertTo-Base64 -Content $DpsEnrollment.Certificate.PrivateKey.ToPem()
+        $Values['IOT_DPS_INDIVIDUAL_REGISTRATION_ID'] = $DpsEnrollment.Id
+    }
+
+    $RootCa = @($Dps.RootCaCertificates)[0]
+    $X509Group = @($Dps.Enrollments.GroupX509)[0]
+    if ($null -ne $X509Group) {
+        $Identities = @($X509Group.Identities)
+        for ($i = 0; $i -lt $Identities.Count; $i++) {
+            # The device presents its chain up to the root CA the group's CA was verified against.
+            $Chain = @($Identities[$i].Certificate.ToPem(), $X509Group.Certificate.ToPem()) + @(if ($null -ne $RootCa) { $RootCa.ToPem() })
+            $Identity = [ordered]@{
+                IOT_DPS_GROUP_X509_REGISTRATION_ID = $Identities[$i].Id
+                IOT_DPS_GROUP_X509_CERTIFICATE = ConvertTo-Base64 -Content ($Chain -join "`n")
+                IOT_DPS_GROUP_X509_KEY = ConvertTo-Base64 -Content $Identities[$i].Certificate.PrivateKey.ToRsaPkcs1Pem()
+            }
+            foreach ($Name in $Identity.Keys) {
+                if ($i -eq 0) { $Values[$Name] = $Identity[$Name] }
+                $Values["$($Name)_$i"] = $Identity[$Name]
+            }
+        }
+    }
+
+    if ($null -ne $RootCa) {
+        $Values['PROVISIONING_ROOT_CERT'] = ConvertTo-Base64 -Content $RootCa.ToPem()
+        $Values['PROVISIONING_ROOT_CERT_KEY'] = ConvertTo-Base64 -Content $RootCa.PrivateKey.ToPem()
+    }
+
+    if ($null -ne $TestEnvInfo.AdrPolicy -and $TestEnvInfo.AdrPolicy.IsComplete()) {
+        $Values['ADR_CERT_MGMT_NAMESPACE_NAME'] = $TestEnvInfo.AdrPolicy.NamespaceName
+        $Values['ADR_CERT_MGMT_CERTIFICATE_AUTHORITY_NAME'] = $TestEnvInfo.AdrPolicy.CertificateAuthorityName
+        $Values['ADR_CERT_MGMT_POLICY_NAME'] = $TestEnvInfo.AdrPolicy.CertificatePolicyName
+    }
+
+    $Values['AZURE_RESOURCE_GROUP'] = $TestEnvInfo.AzureResourceGroup
+
+    $Suffixed = [ordered]@{}
+    foreach ($Name in $Values.Keys) {
+        $Suffixed["$Name$NameSuffix"] = $Values[$Name]
+    }
+    return $Suffixed
+}
+
+function ConvertTo-E2ETestConfigScript {
+    <#
+    .SYNOPSIS
+    A bash or PowerShell script that sets each name to its value, in order.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][System.Collections.Specialized.OrderedDictionary]$Values,
+        [ValidateSet('powershell', 'bash')][string]$Target = "bash"
+    )
 
     if ($Target -eq "powershell") {
-        $Lines = @(
-            "`$env:IOTHUB_CONNECTION_STRING = `"$($TestEnvInfo.IotHub.ConnectionString)`""
-            "`$env:IOT_DPS_GLOBAL_ENDPOINT = `"$($TestEnvInfo.Dps.DeviceFqdn)`""
-            "`$env:IOT_DPS_CONNECTION_STRING = `"$($TestEnvInfo.Dps.ConnectionString)`""
-            "`$env:IOT_DPS_ID_SCOPE = `"$($TestEnvInfo.Dps.IdScope)`""
-            "`$env:IOTHUB_E2E_X509_CERT_BASE64 = `"$IotHubDeviceCertificateBase64`""
-            "`$env:IOTHUB_E2E_X509_PRIVATE_KEY_BASE64 = `"$IotHubDevicePrivateKeyBase64`""
-            "`$env:IOTHUB_E2E_X509_THUMBPRINT = `"$IotHubDeviceCertificateThumbprint`""
-            "`$env:IOT_DPS_INDIVIDUAL_X509_CERTIFICATE = `"$DpsCertificateBase64`""
-            "`$env:IOT_DPS_INDIVIDUAL_X509_KEY = `"$DpsPrivateKeyBase64`""
-            "`$env:IOT_DPS_INDIVIDUAL_REGISTRATION_ID = `"$DpsRegistrationId`""
-            "`$env:PROVISIONING_ROOT_CERT = `"$DpsRootCACertificateBase64`""
-            "`$env:PROVISIONING_ROOT_CERT_KEY = `"$DpsRootCAPrivateKeyBase64`""
-            "`$env:ADR_CERT_MGMT_NAMESPACE_NAME = `"$($TestEnvInfo.AdrPolicy.NamespaceName)`""
-            "`$env:ADR_CERT_MGMT_CERTIFICATE_AUTHORITY_NAME = `"$($TestEnvInfo.AdrPolicy.CertificateAuthorityName)`""
-            "`$env:ADR_CERT_MGMT_POLICY_NAME = `"$($TestEnvInfo.AdrPolicy.CertificatePolicyName)`""
-            $(if ($SymmKeyGroupEnrollmentId) { "`$env:IOT_DPS_SYMM_KEY_GROUP_ENROLLMENT_ID = `"$SymmKeyGroupEnrollmentId`"" })
-            $(if ($SymmKeyGroupPrimaryKey) { "`$env:IOT_DPS_SYMM_KEY_GROUP_PRIMARY_KEY = `"$SymmKeyGroupPrimaryKey`"" })
-            "`$env:AZURE_RESOURCE_GROUP = `"$($TestEnvInfo.AzureResourceGroup)`""
-        )
-    } else { # bash
-        $Lines = @(
-            "#!/bin/bash"
-            "export IOTHUB_CONNECTION_STRING=`"$($TestEnvInfo.IotHub.ConnectionString)`""
-            "export IOT_DPS_GLOBAL_ENDPOINT=`"$($TestEnvInfo.Dps.DeviceFqdn)`""
-            "export IOT_DPS_CONNECTION_STRING=`"$($TestEnvInfo.Dps.ConnectionString)`""
-            "export IOT_DPS_ID_SCOPE=`"$($TestEnvInfo.Dps.IdScope)`""
-            "export IOTHUB_E2E_X509_CERT_BASE64=`"$IotHubDeviceCertificateBase64`""
-            "export IOTHUB_E2E_X509_PRIVATE_KEY_BASE64=`"$IotHubDevicePrivateKeyBase64`""
-            "export IOTHUB_E2E_X509_THUMBPRINT=`"$IotHubDeviceCertificateThumbprint`""
-            "export IOT_DPS_INDIVIDUAL_X509_CERTIFICATE=`"$DpsCertificateBase64`""
-            "export IOT_DPS_INDIVIDUAL_X509_KEY=`"$DpsPrivateKeyBase64`""
-            "export IOT_DPS_INDIVIDUAL_REGISTRATION_ID=`"$DpsRegistrationId`""
-            "export PROVISIONING_ROOT_CERT=`"$DpsRootCACertificateBase64`""
-            "export PROVISIONING_ROOT_CERT_KEY=`"$DpsRootCAPrivateKeyBase64`""
-            "export ADR_CERT_MGMT_NAMESPACE_NAME=`"$($TestEnvInfo.AdrPolicy.NamespaceName)`""
-            "export ADR_CERT_MGMT_CERTIFICATE_AUTHORITY_NAME=`"$($TestEnvInfo.AdrPolicy.CertificateAuthorityName)`""
-            "export ADR_CERT_MGMT_POLICY_NAME=`"$($TestEnvInfo.AdrPolicy.CertificatePolicyName)`""
-            $(if ($SymmKeyGroupEnrollmentId) { "export IOT_DPS_SYMM_KEY_GROUP_ENROLLMENT_ID=`"$SymmKeyGroupEnrollmentId`"" })
-            $(if ($SymmKeyGroupPrimaryKey) { "export IOT_DPS_SYMM_KEY_GROUP_PRIMARY_KEY=`"$SymmKeyGroupPrimaryKey`"" })
-            "export AZURE_RESOURCE_GROUP=`"$($TestEnvInfo.AzureResourceGroup)`""
-        )
+        $Lines = @($Values.Keys | %{ "`$env:$_ = `"$($Values[$_])`"" })
+    } else {
+        $Lines = @("#!/bin/bash") + @($Values.Keys | %{ "export $_=`"$($Values[$_])`"" })
     }
 
-    $Content = $($Lines -join "`n") + "`n"
-
-    Set-FileContent -Path "$OutFile" -Content "$Content"
-
-    Write-Host "End-to-End test configuration written to $OutFile"
-
-    return $OutFile
+    return $($Lines -join "`n") + "`n"
 }
 
 function New-AzIotPythonSDKE2ETestConfig {

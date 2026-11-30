@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
 Drives New-AzIotMqttv5TestEnvironment with `az` stubbed, and checks the MQTT v5 hub and DPS it
-creates, that it never calls 'az iot hub', that a topic group dropped by the ADR link is restored,
-that telemetry routing to an Event Hub goes through one ARM write, and the environment it returns.
+creates, that it checks the ARM api-versions first, that it never calls 'az iot hub', that a topic group
+dropped by the ADR link is restored, that telemetry routing to an Event Hub goes through one ARM write,
+the symmetric-key enrollment group linked to the ADR policy, and the environment it returns.
 
 .DESCRIPTION
 Provisions nothing and needs no credentials. `az` is replaced by a stub that records every call and
@@ -42,7 +43,7 @@ $Module = Get-Module AzIotSdkTest
 function global:Get-StubKey([string]$Url) { ([uri]$Url).AbsolutePath.ToLowerInvariant().TrimEnd('/') }
 function global:Get-StubHubKey { @($global:Stub.Resources.Keys | ?{ $_ -like '*/microsoft.devices/iothubs/*' -and $_ -notlike '*/consumergroups/*' })[0] }
 
-function global:Reset-Stub([switch]$LinkDropsTopicGroups, [scriptblock]$ConcurrentHubChange) {
+function global:Reset-Stub([switch]$LinkDropsTopicGroups, [scriptblock]$ConcurrentHubChange, [switch]$AdrApiVersionUnavailable) {
     $global:Stub = @{
         Calls = New-Object System.Collections.Generic.List[object]
         Resources = @{}
@@ -50,6 +51,7 @@ function global:Reset-Stub([switch]$LinkDropsTopicGroups, [scriptblock]$Concurre
         EventHubs = @()
         LinkDropsTopicGroups = [bool]$LinkDropsTopicGroups
         ConcurrentHubChange = $ConcurrentHubChange
+        AdrApiVersionUnavailable = [bool]$AdrApiVersionUnavailable
         ETagCounter = 0
     }
 }
@@ -66,7 +68,7 @@ function global:az {
     }
     $IfMatch = $null
     $HeadersIndex = [array]::IndexOf($Argv, '--headers')
-    if ($HeadersIndex -ge 0) {
+    if ($HeadersIndex -ge 0 -and $Argv[$HeadersIndex + 1].StartsWith('@')) {
         $IfMatch = (Get-Content -Raw -Path $Argv[$HeadersIndex + 1].Substring(1) | ConvertFrom-Json).'If-Match'
     }
     $global:Stub.Calls.Add([pscustomobject]@{ Line = $Joined; Body = $Body; IfMatch = $IfMatch })
@@ -82,6 +84,11 @@ function global:az {
             $Url = Opt '--url'
             $Method = Opt '--method'
             $Key = Get-StubKey $Url
+            if ($global:Stub.AdrApiVersionUnavailable -and $Key -like '*/providers/microsoft.deviceregistry/namespaces') {
+                Write-Error -ErrorAction Continue "(NoRegisteredProviderFound) No registered resource provider found for location 'eastus2euap' and API version '$(([uri]$Url).Query)'."
+                $global:LASTEXITCODE = 1
+                return
+            }
             if ($Method -eq 'POST' -and $Key -like '*/listkeys') {
                 return '{"value":[{"keyName":"service","primaryKey":"U0VSVklDRQ=="},{"keyName":"iothubowner","primaryKey":"T1dORVI="}]}'
             }
@@ -103,6 +110,9 @@ function global:az {
                 $Resource | Add-Member -Force id ([uri]$Url).AbsolutePath
                 if ($null -eq $Resource.properties) { $Resource | Add-Member -Force properties ([pscustomobject]@{}) }
                 $Resource.properties | Add-Member -Force provisioningState 'Succeeded'
+                if ($Key -like '/enrollmentgroups/*') {
+                    $Resource.attestation | Add-Member -Force symmetricKey ([pscustomobject]@{ primaryKey = 'R1JPVVBQUklNQVJZ'; secondaryKey = 'R1JPVVBTRUNPTkRBUlk=' })
+                }
                 if ($Key -like '*/provisioningservices/*') {
                     $Resource.properties | Add-Member -Force idScope '0ne00000000'
                     $Resource.properties | Add-Member -Force deviceProvisioningHostName 'global.azure-devices-provisioning.net'
@@ -164,11 +174,22 @@ $ResourceGroupPutPattern = '^rest --method PUT --url \S+/resourcegroups/StubRg\?
 # telemetry to an Event Hub, and a link that drops the topic groups.
 Reset-Stub -LinkDropsTopicGroups
 $Info = New-AzIotMqttv5TestEnvironment @EnvArgs -DisableLocalAuth -EventHubConsumerGroups e2e-0 -RouteTelemetryToEventHub -TelemetryEventHubConsumerGroups t-0 `
-    -IotHubUnits 2 -DataPlaneServicePrincipalIds ci-principal -Permanent
+    -IotHubUnits 2 -DataPlaneServicePrincipalIds ci-principal -Permanent -DpsSymmKeyGroupEnrollmentDevices 2
 $ResourceGroupPut = @(Find-Calls $ResourceGroupPutPattern)
 Assert ($ResourceGroupPut.Count -eq 1 -and ($Stub.Calls[$ResourceGroupPut[0]].Body | ConvertFrom-Json).tags.AzIotSdkTestPermanent -eq 'true') "full: the resource group must be created tagged AzIotSdkTestPermanent=true."
 Assert ($Stub.RoleAssignments -contains "ci-principal|$IotHubDataContributor|/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/StubRg/providers/Microsoft.Devices/IotHubs/stubhub") "full: the CI principal must be granted IoT Hub Data Contributor on the hub."
 Assert (@($Stub.RoleAssignments | ?{ $_ -like "ci-principal|$EventHubsDataReceiver|/eh/*/telemetry" }).Count -eq 1) "full: the CI principal must be granted Azure Event Hubs Data Receiver on the telemetry Event Hub."
+$Probes = @(Find-Calls '^rest --method GET --url \S+/subscriptions/[^/]+/providers/')
+$ProbeUrls = @($Probes | %{ ($Stub.Calls[$_].Line -split ' ')[4] })
+Assert ((@($ProbeUrls) -join ' ') -eq 'https://eastus2euap.management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Devices/provisioningServices?api-version=2026-03-01-preview https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Devices/IotHubs?api-version=2026-10-01-preview https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.DeviceRegistry/namespaces?api-version=2026-11-01-preview') "full: unexpected api-version checks: $($ProbeUrls -join ' | ')"
+Assert ($Probes.Count -eq 3 -and $Probes[-1] -lt $ResourceGroupPut[0]) "full: the api-versions must be checked before the resource group is created."
+Assert (@($Stub.RoleAssignments | ?{ $_ -like "caller-oid|$EventHubsDataReceiver|/eh/*/telemetry" }).Count -eq 1) "full: the caller must be granted Azure Event Hubs Data Receiver on the telemetry Event Hub."
+$GroupPut = @(Find-Calls '^rest --method PUT --url https://stubdps\.azure-devices-provisioning\.net/enrollmentGroups/test-enrollment-sk-group\?api-version=2026-11-01 ')
+$GroupBody = if ($GroupPut.Count -eq 1) { $Stub.Calls[$GroupPut[0]].Body | ConvertFrom-Json }
+Assert ($GroupPut.Count -eq 1 -and $GroupBody.attestation.type -eq 'symmetricKey' -and $GroupBody.provisioningStatus -eq 'enabled') "full: expected one symmetric-key enrollment group PUT, got $($GroupPut.Count): $($GroupBody | ConvertTo-Json -Compress -Depth 5)"
+Assert ($GroupBody.namespaceName -eq $Info.AdrPolicy.NamespaceName -and $GroupBody.certificateAuthorityName -eq $Info.AdrPolicy.CertificateAuthorityName -and $GroupBody.certificatePolicyName -eq $Info.AdrPolicy.CertificatePolicyName -and $Info.AdrPolicy.IsComplete()) "full: the symmetric-key enrollment group must reference the ADR certificate policy: $($GroupBody | ConvertTo-Json -Compress -Depth 5)"
+$SkGroup = @($Info.Dps.Enrollments.GroupSymmetricKey)
+Assert ($SkGroup.Count -eq 1 -and $SkGroup[0].Id -eq 'test-enrollment-sk-group' -and $SkGroup[0].PrimaryKey -eq 'R1JPVVBQUklNQVJZ' -and (@($SkGroup[0].Identities | %{ $_.Id }) -join ',') -eq 'group-prov-sk-0,group-prov-sk-1') "full: symmetric-key enrollment group info: $(@($SkGroup | %{ $_.ToHashtable() }) | ConvertTo-Json -Compress -Depth 4)"
 $HubPuts = Find-Calls $HubPutPattern
 $DpsPut = @(Find-Calls $DpsPutPattern)
 $Link = @(Find-Calls '^<Connect-AdrNamespace>')
@@ -261,6 +282,14 @@ Assert (@($Stub.RoleAssignments | ?{ $_ -like 'caller-oid|*' }).Count -eq 0) "de
 Assert (@(Find-Calls '^eventhubs ').Count -eq 0 -and $null -eq $Info.IotHub.TelemetryEventHub) "defaults: no telemetry Event Hub expected."
 Assert (@(Find-Calls '^iot hub ').Count -eq 0) "defaults: 'az iot hub' must not be called."
 Assert (-not $Info.IotHub.LocalAuthDisabled -and (@($Info.IotHub.EventHub.ConsumerGroups) -join ',') -eq '$Default') "defaults: hub info: $($Info.IotHub.ToHashtable() | ConvertTo-Json -Compress -Depth 3)"
+Assert (@(Find-Calls '/enrollmentGroups/').Count -eq 0 -and @($Info.Dps.Enrollments.GroupSymmetricKey).Count -eq 0) "defaults: no enrollment group expected."
+
+# An api-version ARM does not serve fails before the resource group is created.
+Reset-Stub -AdrApiVersionUnavailable
+$Thrown = $null
+try { New-AzIotMqttv5TestEnvironment @EnvArgs | Out-Null } catch { $Thrown = $_.Exception.Message }
+Assert ("$Thrown" -match '^Microsoft\.DeviceRegistry/namespaces api-version 2026-11-01-preview is not available' -and "$Thrown" -match 'NoRegisteredProviderFound') "api-version: expected the ADR api-version check to fail, got '$Thrown'."
+Assert (@(Find-Calls '^rest --method PUT ').Count -eq 0 -and @(Find-Calls '^(group|extension) ').Count -eq 0) "api-version: nothing may be created after a failed api-version check: $(@(Find-Calls '^rest --method PUT ' | %{ $Stub.Calls[$_].Line }) -join ' | ')"
 
 # Invalid arguments fail before anything is called.
 foreach ($Case in @(
