@@ -1,0 +1,119 @@
+<#
+.SYNOPSIS
+Checks that the ARM helpers retry throttling (429) and that the api-version check probes ARM itself,
+with `az` stubbed.
+
+.DESCRIPTION
+Provisions nothing and needs no credentials. `az` is replaced by a stub that answers each call with
+the next scripted response.
+
+.EXAMPLE
+pwsh -NoProfile -File tests/Test-ArmRequestRetry.ps1
+#>
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+Import-Module (Join-Path $RepoRoot 'scripts/AzIotSdkTest/AzIotSdkTest.psd1') -Force
+$Module = Get-Module AzIotSdkTest
+& $Module {
+    function script:Start-Sleep { param([int]$Seconds) $global:Stub.Sleeps.Add($Seconds) }
+}
+
+# A throttled ADR namespace create, as the resource provider reports it.
+$ThrottledIdentityOperation = 'ERROR: {"error":{"code":"FailedIdentityOperation","message":"Identity operation for resource ''/subscriptions/s/resourceGroups/rg/providers/Microsoft.DeviceRegistry/namespaces/ns'' failed with error ''Failed to perform resource identity operation. Status: ''429''. Response: ''{\"error\":{\"code\":\"429\",\"message\":\"Request is temporarily throttled because tenant 00000000-0000-0000-0000-000000000000 has issued too many requests. Retry after 5 seconds.\"}}''.''."}}'
+
+function global:Reset-Stub([object[]]$Responses) {
+    # Each response is a string (stdout of a successful call) or @{ Error = '...' } (a failed call).
+    $global:Stub = @{
+        Calls = New-Object System.Collections.Generic.List[string]
+        Responses = New-Object System.Collections.Generic.Queue[object]
+        Sleeps = New-Object System.Collections.Generic.List[int]
+    }
+    foreach ($Response in $Responses) { $global:Stub.Responses.Enqueue($Response) }
+}
+
+function global:az {
+    $Joined = @($args | %{ "$_" }) -join ' '
+    $global:Stub.Calls.Add($Joined)
+    $global:LASTEXITCODE = 0
+    $Response = if ($global:Stub.Responses.Count -gt 0) { $global:Stub.Responses.Dequeue() } else { '{}' }
+    if ($Response -is [hashtable]) {
+        Write-Error -ErrorAction Continue $Response.Error
+        $global:LASTEXITCODE = 1
+        return
+    }
+    return $Response
+}
+
+$Problems = New-Object System.Collections.Generic.List[string]
+function Assert([bool]$Condition, [string]$Message) { if (-not $Condition) { $Problems.Add($Message) } }
+$Url = 'https://management.azure.com/subscriptions/s/resourceGroups/rg/providers/Microsoft.DeviceRegistry/namespaces/ns?api-version=2026-11-01-preview'
+
+# The throttling pattern matches the wrapped 429 and the plain one, not a 429 inside an id.
+$Pattern = & $Module { $script:ArmThrottlingPattern }
+Assert ($ThrottledIdentityOperation -match $Pattern) "pattern: the throttled FailedIdentityOperation must match."
+Assert ('ERROR: Too Many Requests({"error":{"code":"TooManyRequests"}})' -match $Pattern) "pattern: a plain 429 must match."
+Assert (-not ('ERROR: (BadRequest) Invalid. Correlation id 4290-1429-0429' -match $Pattern)) "pattern: a 429 inside an id must not match."
+Assert ($ThrottledIdentityOperation -match (& $Module { $script:ArmTransientPattern })) "pattern: the transient ARM pattern must include throttling."
+
+# Invoke-AzRest retries a throttled call with backoff, and returns what the retry answered.
+Reset-Stub @(@{ Error = $ThrottledIdentityOperation }, @{ Error = 'ERROR: Too Many Requests' }, '{"name":"ns"}')
+$Result = & $Module { param($Url) Invoke-AzRest -Method PUT -Url $Url -Body @{ location = 'x' } } $Url
+Assert ($Stub.Calls.Count -eq 3 -and $Result.name -eq 'ns') "rest-throttled: expected 3 calls and the third answer, got $($Stub.Calls.Count) call(s) and '$($Result | ConvertTo-Json -Compress)'."
+Assert ((@($Stub.Sleeps) -join ',') -eq '10,20') "rest-throttled: expected backoff 10,20, got '$(@($Stub.Sleeps) -join ',')'."
+
+# Throttled on every attempt: gives up after the last one, and the error says why.
+Reset-Stub @(1..10 | %{ @{ Error = $ThrottledIdentityOperation } })
+$Thrown = $null
+try { & $Module { param($Url) Invoke-AzRest -Url $Url } $Url | Out-Null } catch { $Thrown = $_.Exception.Message }
+Assert ($Stub.Calls.Count -eq 4 -and "$Thrown" -match 'temporarily throttled' -and "$Thrown" -match '^ERROR: "GET https://management') "rest-exhausted: expected 4 calls and the throttling error, got $($Stub.Calls.Count) call(s) and '$Thrown'."
+
+# Any other failure is not retried, and its text is in the error.
+Reset-Stub @(@{ Error = 'ERROR: (ResourceNotFound) The resource was not found.' }, '{}')
+$Thrown = $null
+try { & $Module { param($Url) Invoke-AzRest -Url $Url } $Url | Out-Null } catch { $Thrown = $_.Exception.Message }
+Assert ($Stub.Calls.Count -eq 1 -and "$Thrown" -match 'ResourceNotFound' -and $Stub.Sleeps.Count -eq 0) "rest-other: expected 1 call and the error text, got $($Stub.Calls.Count) call(s) and '$Thrown'."
+
+# AllowFailure still answers $null on any failure, without retrying.
+Reset-Stub @(@{ Error = 'ERROR: Too Many Requests' }, '{}')
+$Result = & $Module { param($Url) Invoke-AzRest -Url $Url -AllowFailure } $Url
+Assert ($null -eq $Result -and $Stub.Calls.Count -eq 1) "rest-allow-failure: expected `$null after 1 call, got $($Stub.Calls.Count) call(s)."
+
+# Invoke-WithRetry retries throttling whatever -RetryOnPattern says.
+Reset-Stub @(@{ Error = 'ERROR: Too Many Requests' }, '"done"')
+$Result = & $Module { Invoke-WithRetry -Step 'throttled' -RetryOnPattern 'NeverMatches' -ThrowOnFailure -Command { az iot hub show --only-show-errors | ConvertFrom-Json } }
+Assert ($Result -eq 'done' -and $Stub.Calls.Count -eq 2) "with-retry: expected the second answer after 2 calls, got '$Result' after $($Stub.Calls.Count)."
+
+# New-AzArmResource: a create still throttled after Invoke-AzRest's own retries is retried again,
+# then waited for and read back.
+Reset-Stub (@(1..4 | %{ @{ Error = $ThrottledIdentityOperation } }) + @('{"name":"ns"}', '{"properties":{"provisioningState":"Succeeded"}}', '{"name":"ns","id":"/ns"}'))
+$Result = & $Module { param($Url) New-AzArmResource -Url $Url -Step 'ADR namespace' -Body @{ location = 'x' } } $Url
+Assert ($Result.id -eq '/ns' -and $Stub.Calls.Count -eq 7) "arm-resource: expected the resource after 7 calls, got '$($Result | ConvertTo-Json -Compress)' after $($Stub.Calls.Count)."
+
+# The api-version check lists each type at its api-version, on the host the module uses for it.
+Reset-Stub @('{"value":[]}', '{"value":[]}')
+& $Module { Assert-AzArmApiVersionAvailable -SubscriptionId 's' -ResourceTypes @(
+    @{ Type = 'Microsoft.Devices/provisioningServices'; ApiVersion = '2026-03-01-preview'; ArmHost = 'https://eastus2euap.management.azure.com' }
+    @{ Type = 'Microsoft.DeviceRegistry/namespaces'; ApiVersion = '2026-11-02-preview' }
+) }
+Assert ($Stub.Calls.Count -eq 2 -and
+    $Stub.Calls[0] -match '^rest --method GET --url https://eastus2euap\.management\.azure\.com/subscriptions/s/providers/Microsoft\.Devices/provisioningServices\?api-version=2026-03-01-preview ' -and
+    $Stub.Calls[1] -match '^rest --method GET --url https://management\.azure\.com/subscriptions/s/providers/Microsoft\.DeviceRegistry/namespaces\?api-version=2026-11-02-preview ') "api-version: unexpected calls: $($Stub.Calls -join ' | ')"
+Assert (@($Stub.Calls | ?{ $_ -match '^provider ' }).Count -eq 0) "api-version: 'az provider' must not be used."
+
+# An api-version ARM does not serve fails at once, naming the type and version.
+Reset-Stub @(@{ Error = "ERROR: (InvalidResourceType) The resource type 'namespaces' could not be found for api version '2099-01-01-preview'." }, '{}')
+$Thrown = $null
+try { & $Module { Assert-AzArmApiVersionAvailable -SubscriptionId 's' -ResourceTypes @(@{ Type = 'Microsoft.DeviceRegistry/namespaces'; ApiVersion = '2099-01-01-preview' }) } } catch { $Thrown = $_.Exception.Message }
+Assert ($Stub.Calls.Count -eq 1 -and "$Thrown" -match '^Microsoft\.DeviceRegistry/namespaces api-version 2099-01-01-preview is not available' -and "$Thrown" -match 'InvalidResourceType') "api-version-missing: expected one call and a named error, got $($Stub.Calls.Count) call(s) and '$Thrown'."
+
+if ($Problems.Count -gt 0) {
+    $Problems | %{ Write-Host "FAIL: $_" }
+    exit 1
+}
+Write-Host "OK: ARM request retry and api-version check."
+# The stubbed az leaves LASTEXITCODE at 1 after its scripted failures; GitHub's pwsh step exits with it.
+exit 0
