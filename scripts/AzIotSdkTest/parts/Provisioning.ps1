@@ -125,8 +125,19 @@ function New-AzIotTestEnvironment {
     # A hub without local auth takes only Entra ID on its data plane.
     $IotHubAuthArgs = @(if ($DisableLocalAuth) { '--auth-type', 'login' })
 
+    # The preview api-versions this environment is created with.
+    $RequiredArmApiVersions = @()
+    if ($EnableCertificateManagement) {
+        $RequiredArmApiVersions += @{ Type = 'Microsoft.Devices/IotHubs'; ApiVersion = $script:IotHubApiVersion }
+        $RequiredArmApiVersions += @{ Type = 'Microsoft.DeviceRegistry/namespaces'; ApiVersion = $script:AdrApiVersion }
+    }
+    if (($EnableCertificateManagement -or $DisableLocalAuth) -and -not $NoDps) {
+        $RequiredArmApiVersions += @{ Type = 'Microsoft.Devices/provisioningServices'; ApiVersion = $script:DpsControlPlaneApiVersion
+            ArmHost = Get-DpsArmHost -Location $AzureLocation }
+    }
+
     $ResourceGroupContext = Initialize-AzIotTestResourceGroup -AzureLocation $AzureLocation -AzureSubscriptionId $AzureSubscriptionId `
-        -ResourceGroup $ResourceGroup -ResourceGroupTags $ResourceGroupTags -Permanent:$Permanent
+        -ResourceGroup $ResourceGroup -ResourceGroupTags $ResourceGroupTags -Permanent:$Permanent -RequiredArmApiVersions $RequiredArmApiVersions
     $AzureAccount = $ResourceGroupContext.AzureAccount
     $AzureSubscriptionId = $ResourceGroupContext.SubscriptionId
 
@@ -455,6 +466,9 @@ function Initialize-AzIotTestResourceGroup {
     Tags the group 'AzIotSdkTestPermanent=true', which Remove-LeftoverAzureResourceGroups never
     deletes, and refuses a name starting with Get-AzureResourceGroupNamePrefix. An existing group
     keeps that tag even without -Permanent.
+    .PARAMETER RequiredArmApiVersions
+    Resource types and api-versions to check before the resource group is touched; see
+    Assert-AzArmApiVersionAvailable -ResourceTypes.
 
     .OUTPUTS
     An object with AzureAccount ('az account show') and SubscriptionId.
@@ -464,7 +478,8 @@ function Initialize-AzIotTestResourceGroup {
         [string]$AzureSubscriptionId = $null,
         [Parameter(Mandatory = $true)][string]$ResourceGroup,
         [Hashtable]$ResourceGroupTags = $null,
-        [switch]$Permanent
+        [switch]$Permanent,
+        [Hashtable[]]$RequiredArmApiVersions = @()
     )
 
     $CleanupPrefix = Get-AzureResourceGroupNamePrefix
@@ -494,6 +509,10 @@ function Initialize-AzIotTestResourceGroup {
     } else {
         $discard = az account set --subscription "$AzureSubscriptionId" --only-show-errors
         Stop-OnError -Step "Set Azure subscription"
+    }
+
+    if ($RequiredArmApiVersions.Count -gt 0) {
+        Assert-AzArmApiVersionAvailable -SubscriptionId $AzureSubscriptionId -ResourceTypes $RequiredArmApiVersions
     }
 
     # Required for the IoT Hub and DPS command groups. ADR is reached through ARM directly.

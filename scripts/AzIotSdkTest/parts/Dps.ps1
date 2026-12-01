@@ -51,7 +51,13 @@ $script:ArmServerErrorPattern = 'Service ?Unavailable|Gateway ?Timeout|Bad ?Gate
 # The CLI's connection to the service can drop before any answer, e.g. "('Connection aborted.',
 # ConnectionResetError(10054, 'An existing connection was forcibly closed by the remote host'...))".
 $script:ConnectionErrorPattern = 'Connection aborted|ConnectionResetError|RemoteDisconnected|Connection reset by peer|Read timed out'
-$script:ArmTransientPattern = "$($script:ArmServerErrorPattern)|$($script:ConnectionErrorPattern)|Too ?Many ?Requests"
+# ARM and resource providers throttle with 429, sometimes wrapped in another error, e.g. a
+# FailedIdentityOperation carrying "Status: '429'" and "Request is temporarily throttled because
+# tenant ... has issued too many requests". Every retry helper retries it.
+$script:ArmThrottlingPattern = "Too ?Many ?Requests|temporarily throttled|Status: '429'"
+$script:ArmThrottlingMaxAttempts = 4
+$script:ArmThrottlingInitialDelaySeconds = 10
+$script:ArmTransientPattern = "$($script:ArmServerErrorPattern)|$($script:ConnectionErrorPattern)|$($script:ArmThrottlingPattern)"
 # Server-side (5xx) and connection failures for IoT Hub and DPS: they name their 5xx IH5xxxxx, e.g.
 # "(500019) Internal Error ... errorcode: IH500019" from 'az iot dps create'.
 $script:IotTransientPattern = "\bIH5\d{5}\b|$($script:ArmServerErrorPattern)|$($script:ConnectionErrorPattern)"

@@ -142,6 +142,48 @@ Remove-AzIotStaleTestDevices -ResourceGroup <rg> -IotHubName <hub> -DpsName <dps
   device. A device whose registration or ADR device could not be deleted stays
   on the hub, for the next run to find, and the cmdlet fails.
 
+## .NET SDK e2e test configuration
+
+`New-AzIotNetSDKE2ETestConfig` writes one environment per call. For an MQTT v3
+hub with local authentication enabled it writes the variables it always has.
+For a hub with local authentication disabled, or an MQTT v5 hub, it writes:
+
+* `IOTHUB_HOSTNAME`, and `IOTHUB_CONNECTION_STRING` only while local
+  authentication is enabled: tests sign in to the hub with Microsoft Entra ID;
+* `IOT_DPS_GLOBAL_ENDPOINT`, `IOT_DPS_CONNECTION_STRING`, `IOT_DPS_ID_SCOPE`;
+* `IOT_DPS_SYMM_KEY_GROUP_ENROLLMENT_ID` and `_PRIMARY_KEY`, from the first
+  symmetric-key enrollment group;
+* the X.509 device and individual enrollment, as before, when there are any;
+* `IOT_DPS_GROUP_X509_REGISTRATION_ID`, `_CERTIFICATE` (the device, group and
+  root certificates) and `_KEY` (PKCS#1) for the first device of the first X.509
+  group, and the same names suffixed `_<i>` for each of its devices;
+* `PROVISIONING_ROOT_CERT[_KEY]`, `ADR_CERT_MGMT_*` and `AZURE_RESOURCE_GROUP`.
+
+For an MQTT v5 hub every name ends in `_MQTTV5` (e.g.
+`IOT_DPS_GROUP_X509_KEY_0_MQTTV5`), so the two environments can be loaded
+together:
+
+```powershell
+$Mqttv3 = New-AzIotTestEnvironment -DisableLocalAuth -EnableCertificateManagement -EnableFileUpload -DpsSymmKeyGroupEnrollmentDevices 1 `
+    -DpsX509GroupEnrollmentDevices 1 -DpsX509IndividualEnrollments 1 -IotHubX509ThumbprintDevices 1
+$Mqttv5 = New-AzIotMqttv5TestEnvironment -DisableLocalAuth -RouteTelemetryToEventHub -DpsSymmKeyGroupEnrollmentDevices 1
+New-AzIotNetSDKE2ETestConfig -TestEnvInfo $Mqttv3 -Target bash -OutFile e2e-mqttv3.sh
+New-AzIotNetSDKE2ETestConfig -TestEnvInfo $Mqttv5 -Target bash -OutFile e2e-mqttv5.sh
+```
+
+`-DpsSymmKeyGroupEnrollmentDevices` links the group to the ADR certificate
+policy, so its devices can register with a certificate signing request.
+
+## ARM requests
+
+* The preview api-versions an environment is created with are checked before
+  its resource group is created, by listing each resource type at its
+  api-version. `az provider show` is not used: it omits preview api-versions
+  ARM still serves.
+* `Invoke-AzRest` and `Invoke-WithRetry` retry ARM throttling (429, also when a
+  resource provider wraps it, e.g. in `FailedIdentityOperation`) with backoff,
+  so every ARM write made through them does.
+
 ## Windows PowerShell 5.1
 
 The module must stay 5.1-compatible: `vsts/templates/steps-create-azure-resources.yaml`
