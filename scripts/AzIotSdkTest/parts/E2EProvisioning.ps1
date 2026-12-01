@@ -29,6 +29,11 @@ function New-AzIotE2ETestEnvironmentAndConfig {
     .PARAMETER TelemetryEventHubConsumerGroups
     Consumer groups to create on that Event Hub besides $Default, e.g. one per parallel test job.
 
+    .PARAMETER DisableDpsLocalAuth
+    Creates the DPS with local authentication disabled (New-AzIotTestEnvironment -DisableDpsLocalAuth).
+    The configuration then names the DPS service host instead of its connection string; see the
+    config cmdlet.
+
     .PARAMETER ConfigCmdlet
     Test config renderer exported by this module, e.g. New-AzIotCSDKE2ETestConfig. It must take
     -TestEnvInfo, -Target and -OutFile.
@@ -51,6 +56,7 @@ function New-AzIotE2ETestEnvironmentAndConfig {
         [switch]$EnableCertificateManagement,
         [switch]$EnableFileUpload,
         [switch]$DisableLocalAuth,
+        [switch]$DisableDpsLocalAuth,
         [switch]$RouteTelemetryToEventHub,
         [string[]]$TelemetryEventHubConsumerGroups = @(),
         [ValidateRange(0, [int]::MaxValue)]
@@ -100,6 +106,7 @@ function New-AzIotE2ETestEnvironmentAndConfig {
         EnableCertificateManagement = $EnableCertificateManagement
         EnableFileUpload = $EnableFileUpload
         DisableLocalAuth = $DisableLocalAuth
+        DisableDpsLocalAuth = $DisableDpsLocalAuth
         RouteTelemetryToEventHub = $RouteTelemetryToEventHub
         TelemetryEventHubConsumerGroups = $TelemetryEventHubConsumerGroups
     }

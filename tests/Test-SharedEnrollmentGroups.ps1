@@ -45,6 +45,8 @@ function global:az {
     $global:LASTEXITCODE = 0
     switch -Regex ($Joined) {
         '^iot dps connection-string show' { return 'HostName=stubdps.azure-devices-provisioning.net;SharedAccessKeyName=provisioningserviceowner;SharedAccessKey=RkFLRQ==' }
+        '^iot dps show --name stubdps --resource-group StubRg' { return '{"id":"/subscriptions/sub-1/resourceGroups/StubRg/providers/Microsoft.Devices/provisioningServices/stubdps","location":"westus2","properties":{"serviceOperationsHostName":"stubdps.azure-devices-provisioning.net"}}' }
+        '^rest --method GET --url https://management\.azure\.com/\S+/provisioningServices/stubdps\?' { return '{"properties":{}}' }
         '^iot dps certificate list' {
             $Name = [regex]::Match((Opt '--query'), "name=='([^']+)'").Groups[1].Value
             return (ConvertTo-Json -Depth 5 -InputObject @(@($global:Stub.Certificates[$Name]) | ?{ $_ } | %{ @{ name = $_.name; properties = $_.properties } }))

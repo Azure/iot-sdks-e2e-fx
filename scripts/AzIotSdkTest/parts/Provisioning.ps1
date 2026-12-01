@@ -53,6 +53,9 @@ function New-AzIotTestEnvironment {
     .PARAMETER DisableLocalAuth
     Creates the IoT Hub with local (shared access policy) authentication disabled, so its service APIs accept only Microsoft Entra ID. Default is false.
     Device and module SAS and X.509 keep working. The signed-in principal is granted IoT Hub Data Contributor on the hub, the DPS gets a system-assigned identity and links to the hub with it, and hub data-plane calls use '--auth-type login'. The IoT Hub connection string stays in the output for its HostName only. The built-in Event Hub-compatible endpoint accepts only shared access keys, which the hub then refuses; use -RouteTelemetryToEventHub to read device telemetry.
+    .PARAMETER DisableDpsLocalAuth
+    Creates the Device Provisioning Service with local (shared access policy) authentication disabled, so its service APIs (enrollments, registration states) accept only Microsoft Entra ID. Default is false. Independent of -DisableLocalAuth, which is about the hub.
+    The DPS is created through ARM at DPS_LOCAL_AUTH_API_VERSION (default 2026-11-01) with properties.disableLocalAuth, and links to the hub with its system-assigned identity. The signed-in principal and -DataPlaneServicePrincipalIds are granted Device Provisioning Service Data Contributor on the DPS, enrollments are written with '--auth-type login' or an Entra token, and no DPS key is read: Dps.ConnectionString is empty and Dps.LocalAuthDisabled is true. Device attestation (symmetric key, X.509) is unchanged.
     .PARAMETER RouteTelemetryToEventHub
     Routes device telemetry to an Event Hub of its own, read with Microsoft Entra ID only; see Add-AzIotEventHubTelemetryRoute. The signed-in principal can read it. Without -DisableLocalAuth, telemetry is also still routed to the built-in endpoint. Default is false.
     .PARAMETER TelemetryEventHubConsumerGroups
@@ -60,7 +63,7 @@ function New-AzIotTestEnvironment {
     .PARAMETER IotHubUnits
     Number of IoT Hub S1 units. Default is 1. A permanent environment shared by parallel runs may need more.
     .PARAMETER DataPlaneServicePrincipalIds
-    Object ids of service principals that use this environment with Microsoft Entra ID besides the signed-in one, e.g. the CI service connections of a permanent environment. They are granted IoT Hub Data Contributor on the hub and, with -RouteTelemetryToEventHub, Azure Event Hubs Data Receiver on the telemetry Event Hub.
+    Object ids of service principals that use this environment with Microsoft Entra ID besides the signed-in one, e.g. the CI service connections of a permanent environment. They are granted IoT Hub Data Contributor on the hub, with -DisableDpsLocalAuth Device Provisioning Service Data Contributor on the DPS, and, with -RouteTelemetryToEventHub, Azure Event Hubs Data Receiver on the telemetry Event Hub.
     .PARAMETER Permanent
     Marks the environment as kept between runs: its resource group is tagged 'AzIotSdkTestPermanent=true', which Remove-LeftoverAzureResourceGroups never deletes. Requires a -ResourceGroup whose name does not start with Get-AzureResourceGroupNamePrefix. The resources are still created by this call; to rebuild them, delete the group or use another name.
 
@@ -103,6 +106,7 @@ function New-AzIotTestEnvironment {
         [switch]$NoDps,
         [switch]$EnableCertificateManagement,
         [switch]$DisableLocalAuth,
+        [switch]$DisableDpsLocalAuth,
         [switch]$RouteTelemetryToEventHub,
         [string[]]$TelemetryEventHubConsumerGroups = @(),
         [ValidateRange(1, 200)][int]$IotHubUnits = 1,
@@ -115,6 +119,9 @@ function New-AzIotTestEnvironment {
     # resource group behind.
     if ($EnableCertificateManagement -eq $true -and $NoDps -eq $true) {
         throw "Certificate management requires a Device Provisioning Service; -NoDps and -EnableCertificateManagement are mutually exclusive."
+    }
+    if ($DisableDpsLocalAuth -eq $true -and $NoDps -eq $true) {
+        throw "-DisableDpsLocalAuth requires a Device Provisioning Service; it cannot be combined with -NoDps."
     }
     if ($TelemetryEventHubConsumerGroups.Count -gt 0 -and -not $RouteTelemetryToEventHub) {
         throw "-TelemetryEventHubConsumerGroups requires -RouteTelemetryToEventHub."
@@ -131,8 +138,12 @@ function New-AzIotTestEnvironment {
         $RequiredArmApiVersions += @{ Type = 'Microsoft.Devices/IotHubs'; ApiVersion = $script:IotHubApiVersion }
         $RequiredArmApiVersions += @{ Type = 'Microsoft.DeviceRegistry/namespaces'; ApiVersion = $script:AdrApiVersion }
     }
-    if (($EnableCertificateManagement -or $DisableLocalAuth) -and -not $NoDps) {
+    if (($EnableCertificateManagement -or ($DisableLocalAuth -and -not $DisableDpsLocalAuth)) -and -not $NoDps) {
         $RequiredArmApiVersions += @{ Type = 'Microsoft.Devices/provisioningServices'; ApiVersion = $script:DpsControlPlaneApiVersion
+            ArmHost = Get-DpsArmHost -Location $AzureLocation }
+    }
+    if ($DisableDpsLocalAuth) {
+        $RequiredArmApiVersions += @{ Type = 'Microsoft.Devices/provisioningServices'; ApiVersion = $script:DpsLocalAuthApiVersion
             ArmHost = Get-DpsArmHost -Location $AzureLocation }
     }
 
@@ -201,15 +212,17 @@ function New-AzIotTestEnvironment {
     Grant-IotHubDataContributorToServicePrincipals -IotHubId $AzureIoTHub.id -ServicePrincipalIds $DataPlaneServicePrincipalIds
 
     if ($NoDps -eq $false) {
-        if ($EnableCertificateManagement -eq $true -or $DisableLocalAuth -eq $true) {
+        if ($EnableCertificateManagement -eq $true -or $DisableLocalAuth -eq $true -or $DisableDpsLocalAuth -eq $true) {
             # Created through ARM rather than 'az iot dps create' so it comes up WITH a system-assigned
             # identity, which is what authenticates it to the ADR namespace, or to a hub without local
             # auth. The identity cannot be added afterwards: DPS rejects a managed-identity PATCH with
             # IH400158. Confined to these cases so ordinary provisioning keeps the CLI create and does
-            # not take a dependency on a preview api-version it has no use for.
+            # not take a dependency on a preview api-version it has no use for. Without local auth,
+            # at an api-version that knows disableLocalAuth.
             Write-Host "Creating Azure Device Provisioning Service ($DpsName, with a system-assigned identity)."
-            $DpsUrl = "$(Get-DpsArmHost -Location $AzureLocation)/subscriptions/$AzureSubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Devices/provisioningServices/$($DpsName)?api-version=$($script:DpsControlPlaneApiVersion)"
-            $AzureDps = New-AzIotDpsWithSystemIdentity -Url $DpsUrl -DpsName $DpsName -Location $AzureLocation
+            $DpsApiVersion = if ($DisableDpsLocalAuth) { $script:DpsLocalAuthApiVersion } else { $script:DpsControlPlaneApiVersion }
+            $DpsUrl = "$(Get-DpsArmHost -Location $AzureLocation)/subscriptions/$AzureSubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Devices/provisioningServices/$($DpsName)?api-version=$DpsApiVersion"
+            $AzureDps = New-AzIotDpsWithSystemIdentity -Url $DpsUrl -DpsName $DpsName -Location $AzureLocation -DisableLocalAuth:$DisableDpsLocalAuth
         } else {
             Write-Host "Creating Azure Device Provisioning Service ($DpsName)."
             $AzureDps = Invoke-WithRetry -Step "Create Device Provisioning Service" -RetryOnPattern $script:IotTransientPattern -MaxAttempts 3 -Command {
@@ -221,6 +234,7 @@ function New-AzIotTestEnvironment {
                 az iot dps create --name "$DpsName" --resource-group "$ResourceGroup" --location "$AzureLocation" --only-show-errors | ConvertFrom-Json
             }
         }
+        Set-DpsServiceEndpoint -ResourceGroup $ResourceGroup -DpsName $DpsName -HostName $AzureDps.properties.serviceOperationsHostName -LocalAuthDisabled ([bool]$DisableDpsLocalAuth)
     }
 
     if ($EnableCertificateManagement -eq $true) {
@@ -233,9 +247,11 @@ function New-AzIotTestEnvironment {
     if ($NoDps -eq $false) {
         # A DPS linked to an ADR namespace has ADR choosing its provisioning targets, and its own
         # linked-hub list is read-only from then on -- adding to it fails with IH409313.
-        if ($EnableCertificateManagement -eq $false -and $DisableLocalAuth -eq $true) {
+        if ($EnableCertificateManagement -eq $false -and ($DisableLocalAuth -eq $true -or $DisableDpsLocalAuth -eq $true)) {
             # Without local auth the hub rejects the key a default link stores, so the DPS registers
-            # devices as its own identity instead.
+            # devices as its own identity instead. A DPS without local auth is linked the same way:
+            # 'az iot dps linked-hub create' writes the DPS back at an api-version that has no
+            # disableLocalAuth.
             Write-Host "Linking Azure IoT Hub ($IotHubName) to Azure Device Provisioning service ($DpsName) with the DPS identity"
             az role assignment create --assignee-object-id $AzureDps.identity.principalId --assignee-principal-type ServicePrincipal --role $script:IotHubDataContributorRoleId --scope $AzureIoTHub.id --only-show-errors | Out-Null
             Stop-OnError -Step "Assign IoT Hub Data Contributor on $IotHubName to the DPS identity"
@@ -244,19 +260,21 @@ function New-AzIotTestEnvironment {
             # newer than the pinned extension (see Common.ps1). DPS has no PATCH for this, so the
             # create body is PUT again with the link.
             Invoke-WithRetry -Step "Link Azure IoT Hub to Azure Device Provisioning service" -RetryOnPattern "$($script:ArmTransientPattern)|$($script:DataPlaneAccessDeniedPattern)" -Command {
+                $DpsProperties = @{
+                    iotHubs = @(@{
+                        hostName = $AzureIoTHub.properties.hostName
+                        location = $AzureLocation
+                        authenticationType = "SystemAssigned"
+                        applyAllocationPolicy = $true
+                        allocationWeight = 1
+                    })
+                }
+                if ($DisableDpsLocalAuth) { $DpsProperties['disableLocalAuth'] = $true }
                 Invoke-AzRest -Method PUT -Url $DpsUrl -Body @{
                     location = $AzureLocation
                     sku = @{ name = "S1"; capacity = 1 }
                     identity = @{ type = "SystemAssigned" }
-                    properties = @{
-                        iotHubs = @(@{
-                            hostName = $AzureIoTHub.properties.hostName
-                            location = $AzureLocation
-                            authenticationType = "SystemAssigned"
-                            applyAllocationPolicy = $true
-                            allocationWeight = 1
-                        })
-                    }
+                    properties = $DpsProperties
                 } | Out-Null
                 Wait-AzProvisioningState -Url $DpsUrl -Step "Device Provisioning Service ($DpsName) link to $IotHubName"
             } | Out-Null
@@ -268,6 +286,13 @@ function New-AzIotTestEnvironment {
             Write-Host "Linking Azure IoT Hub ($IotHubName) to Azure Device Provisioning service ($DpsName)"
             az iot dps linked-hub create --dps-name "$DpsName" --resource-group "$ResourceGroup" --hub-name "$IotHubName" | Out-Null
             Stop-OnError -Step "Link Azure IoT Hub to Azure Device Provisioning service"
+        }
+
+        if ($DisableDpsLocalAuth -eq $true) {
+            # After every write of the DPS, any of which could have dropped disableLocalAuth.
+            Assert-DpsLocalAuthDisabled -DpsId $AzureDps.id -DpsName $DpsName -Location $AzureLocation
+            Grant-DpsDataContributor -AzureAccount $AzureAccount -DpsId $AzureDps.id -DpsName $DpsName -ResourceGroup $ResourceGroup `
+                -ServicePrincipalIds $DataPlaneServicePrincipalIds
         }
 
         # Step was put here to optimize if blocks, since it's common down.
@@ -447,7 +472,7 @@ function New-AzIotTestEnvironment {
     Stop-OnError -Step "Get IoT Hub's Event Hub Consumer Groups"
 
     if ($NoDps -eq $false) {
-        Set-TestEnvironmentDpsInfo -DpsInfo $TestEnvInfo.Dps -Dps $AzureDps -ResourceGroup $ResourceGroup -DpsName $DpsName -LinkedIotHubFqdn $IotHubFqdn
+        Set-TestEnvironmentDpsInfo -DpsInfo $TestEnvInfo.Dps -Dps $AzureDps -ResourceGroup $ResourceGroup -DpsName $DpsName -LinkedIotHubFqdn $IotHubFqdn -LocalAuthDisabled:$DisableDpsLocalAuth
         $TestEnvInfo.Dps.RootCaCertificates += $DpsRootCertificate
     }
 
@@ -710,19 +735,25 @@ function New-AzIotDpsWithSystemIdentity {
 
     .PARAMETER Url
     ARM URL of the DPS, on the host Get-DpsArmHost gives for -Location.
+    .PARAMETER DisableLocalAuth
+    Sets properties.disableLocalAuth; -Url must then use an api-version that knows it
+    (DpsLocalAuthApiVersion).
     #>
     param(
         [Parameter(Mandatory = $true)][string]$Url,
         [Parameter(Mandatory = $true)][string]$DpsName,
-        [Parameter(Mandatory = $true)][string]$Location
+        [Parameter(Mandatory = $true)][string]$Location,
+        [switch]$DisableLocalAuth
     )
 
+    $Properties = @{}
+    if ($DisableLocalAuth) { $Properties['disableLocalAuth'] = $true }
     # Re-read by New-AzArmResource: idScope and the identity's principalId are populated as it provisions.
     return New-AzArmResource -Url $Url -Step "Device Provisioning Service ($DpsName)" -Body @{
         location = $Location
         sku = @{ name = "S1"; capacity = 1 }
         identity = @{ type = "SystemAssigned" }
-        properties = @{}
+        properties = $Properties
     }
 }
 
@@ -730,7 +761,7 @@ function Set-TestEnvironmentDpsInfo {
     <#
     .SYNOPSIS
     Fills a DpsInfo with the host names, id scope and connection string of a DPS and the hub it
-    provisions to.
+    provisions to. With -LocalAuthDisabled no key is read: the connection string stays empty.
 
     .PARAMETER Dps
     The DPS, as created (properties.deviceProvisioningHostName, serviceOperationsHostName, idScope).
@@ -743,13 +774,18 @@ function Set-TestEnvironmentDpsInfo {
         [Parameter(Mandatory = $true)]$Dps,
         [Parameter(Mandatory = $true)][string]$ResourceGroup,
         [Parameter(Mandatory = $true)][string]$DpsName,
-        [Parameter(Mandatory = $true)][string]$LinkedIotHubFqdn
+        [Parameter(Mandatory = $true)][string]$LinkedIotHubFqdn,
+        [switch]$LocalAuthDisabled
     )
 
     $DpsInfo.DeviceFqdn = $Dps.properties.deviceProvisioningHostName
     $DpsInfo.ServiceFqdn = $Dps.properties.serviceOperationsHostName
     $DpsInfo.IdScope = $Dps.properties.idScope
     $DpsInfo.LinkedIotHubs += $LinkedIotHubFqdn
+    $DpsInfo.LocalAuthDisabled = [bool]$LocalAuthDisabled
+    if ($LocalAuthDisabled) {
+        return
+    }
 
     Write-Host "Getting DPS Connection String"
     $DpsInfo.ConnectionString = $(az iot dps connection-string show -g $ResourceGroup -n $DpsName --kt primary --pn provisioningserviceowner --query connectionString -o tsv)
@@ -1059,18 +1095,23 @@ function Get-AzIotTestEnvironment {
         }
     }
 
-    Write-Host "Getting DPS Connection String"
-    $TestEnvInfo.Dps.ConnectionString = $(az iot dps connection-string show -g $ResourceGroup -n $AzureDps.name --kt primary --pn provisioningserviceowner --query connectionString -o tsv)
-    Stop-OnError -Step "Get DPS Connection String"
+    $DpsEndpoint = Get-DpsServiceEndpoint -ResourceGroup $ResourceGroup -DpsName $AzureDps.name -Dps $AzureDps
+    $TestEnvInfo.Dps.LocalAuthDisabled = $DpsEndpoint.LocalAuthDisabled
+    $DpsAuthArguments = Get-DpsServiceAuthArguments -ResourceGroup $ResourceGroup -DpsName $AzureDps.name
+    if (-not $DpsEndpoint.LocalAuthDisabled) {
+        Write-Host "Getting DPS Connection String"
+        $TestEnvInfo.Dps.ConnectionString = $(az iot dps connection-string show -g $ResourceGroup -n $AzureDps.name --kt primary --pn provisioningserviceowner --query connectionString -o tsv)
+        Stop-OnError -Step "Get DPS Connection String"
+    }
 
     Write-Host "Retrieving DPS individual enrollments"
-    $IndividualEnrollments = az iot dps enrollment list --dps-name $AzureDps.name --resource-group $ResourceGroup | ConvertFrom-Json
+    $IndividualEnrollments = az iot dps enrollment list --dps-name $AzureDps.name --resource-group $ResourceGroup @DpsAuthArguments | ConvertFrom-Json
     Stop-OnError -Step "Retrieve DPS individual enrollments"
 
     foreach ($Enrollment in $IndividualEnrollments) {
         if ($Enrollment.attestation.type -eq "symmetricKey") {
             Write-Host "Retrieving DPS individual enrollment ($($Enrollment.registrationId))"
-            $IndividualEnrollment = az iot dps enrollment show --dps-name $AzureDps.name --resource-group $ResourceGroup --enrollment-id $($Enrollment.registrationId) --show-keys | ConvertFrom-Json
+            $IndividualEnrollment = az iot dps enrollment show --dps-name $AzureDps.name --resource-group $ResourceGroup --enrollment-id $($Enrollment.registrationId) --show-keys @DpsAuthArguments | ConvertFrom-Json
             Stop-OnError -Step "Retrieve DPS individual enrollment ($($Enrollment.registrationId))"
 
             $EnrollmentInfo = [DpsSymmetricKeyIndividualEnrollmentInfo]::new(
@@ -1091,13 +1132,13 @@ function Get-AzIotTestEnvironment {
     }
 
     Write-Host "Retrieving DPS enrollment groups"
-    $EnrollmentGroups = az iot dps enrollment-group list --dps-name $AzureDps.name --resource-group $ResourceGroup | ConvertFrom-Json
+    $EnrollmentGroups = az iot dps enrollment-group list --dps-name $AzureDps.name --resource-group $ResourceGroup @DpsAuthArguments | ConvertFrom-Json
     Stop-OnError -Step "Retrieve DPS enrollment groups"
 
     foreach ($EnrollmentGroup in $EnrollmentGroups) {
         if ($EnrollmentGroup.attestation.type -eq "symmetricKey") {
             Write-Host "Retrieving DPS enrollment group ($($EnrollmentGroup.enrollmentGroupId))"
-            $SymmetricKeyEnrollmentGroup = az iot dps enrollment-group show --dps-name $AzureDps.name --resource-group $ResourceGroup --group-id $($EnrollmentGroup.enrollmentGroupId) --show-keys | ConvertFrom-Json
+            $SymmetricKeyEnrollmentGroup = az iot dps enrollment-group show --dps-name $AzureDps.name --resource-group $ResourceGroup --group-id $($EnrollmentGroup.enrollmentGroupId) --show-keys @DpsAuthArguments | ConvertFrom-Json
             Stop-OnError -Step "Retrieve DPS enrollment group ($($EnrollmentGroup.enrollmentGroupId))"
 
             $EnrollmentGroupInfo = [DpsSymmetricKeyEnrollmentGroupInfo]::new(

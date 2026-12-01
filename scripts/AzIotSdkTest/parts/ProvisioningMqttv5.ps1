@@ -48,6 +48,12 @@ function New-AzIotMqttv5TestEnvironment {
     Creates the hub with local (shared access policy) authentication disabled, so its service APIs
     accept only Microsoft Entra ID. The signed-in principal is granted IoT Hub Data Contributor on the
     hub. The connection strings stay in the output for their host names only.
+    .PARAMETER DisableDpsLocalAuth
+    Creates the DPS with local (shared access policy) authentication disabled, at
+    DPS_LOCAL_AUTH_API_VERSION (default 2026-11-01), so its service APIs accept only Microsoft Entra
+    ID; see New-AzIotTestEnvironment -DisableDpsLocalAuth. The signed-in principal and
+    -DataPlaneServicePrincipalIds are granted Device Provisioning Service Data Contributor on the DPS,
+    no DPS key is read, and Dps.ConnectionString is empty. Independent of -DisableLocalAuth.
     .PARAMETER RouteTelemetryToEventHub
     Also routes device telemetry to an Event Hub of its own, read with Microsoft Entra ID only; see
     Add-AzIotEventHubTelemetryRoute. Telemetry keeps going to the built-in endpoint too.
@@ -63,8 +69,9 @@ function New-AzIotMqttv5TestEnvironment {
     .PARAMETER DataPlaneServicePrincipalIds
     Object ids of service principals that use this environment with Microsoft Entra ID besides the
     signed-in one, e.g. the CI service connections of a permanent environment. They are granted IoT
-    Hub Data Contributor on the hub and, with -RouteTelemetryToEventHub, Azure Event Hubs Data
-    Receiver on the telemetry Event Hub.
+    Hub Data Contributor on the hub, with -DisableDpsLocalAuth Device Provisioning Service Data
+    Contributor on the DPS, and, with -RouteTelemetryToEventHub, Azure Event Hubs Data Receiver on
+    the telemetry Event Hub.
     .PARAMETER Permanent
     Marks the environment as kept between runs; see New-AzIotTestEnvironment -Permanent.
 
@@ -88,6 +95,7 @@ function New-AzIotMqttv5TestEnvironment {
         [string[]]$TopicTemplates = @('e2e/{deviceId}/#', 'e2e/shared/#'),
         [string[]]$EventHubConsumerGroups = @(),
         [switch]$DisableLocalAuth,
+        [switch]$DisableDpsLocalAuth,
         [switch]$RouteTelemetryToEventHub,
         [string[]]$TelemetryEventHubConsumerGroups = @(),
         [ValidateRange(0, 1000)][int]$DpsSymmKeyGroupEnrollmentDevices = 0,
@@ -113,6 +121,9 @@ function New-AzIotMqttv5TestEnvironment {
         @{ Type = 'Microsoft.Devices/IotHubs'; ApiVersion = $script:IotHubMqttv5ApiVersion }
         @{ Type = 'Microsoft.DeviceRegistry/namespaces'; ApiVersion = $script:AdrApiVersion }
     )
+    if ($DisableDpsLocalAuth) {
+        $RequiredArmApiVersions += @{ Type = 'Microsoft.Devices/provisioningServices'; ApiVersion = $script:DpsLocalAuthApiVersion; ArmHost = Get-DpsArmHost -Location $AzureLocation }
+    }
     $ResourceGroupContext = Initialize-AzIotTestResourceGroup -AzureLocation $AzureLocation -AzureSubscriptionId $AzureSubscriptionId `
         -ResourceGroup $ResourceGroup -ResourceGroupTags $ResourceGroupTags -Permanent:$Permanent -RequiredArmApiVersions $RequiredArmApiVersions
     $AzureAccount = $ResourceGroupContext.AzureAccount
@@ -120,8 +131,10 @@ function New-AzIotMqttv5TestEnvironment {
     $ResourceGroupId = "/subscriptions/$AzureSubscriptionId/resourceGroups/$ResourceGroup"
 
     Write-Host "Creating Azure Device Provisioning Service ($DpsName, with a system-assigned identity)."
-    $DpsUrl = "$(Get-DpsArmHost -Location $AzureLocation)$ResourceGroupId/providers/Microsoft.Devices/provisioningServices/$($DpsName)?api-version=$($script:DpsControlPlaneApiVersion)"
-    $AzureDps = New-AzIotDpsWithSystemIdentity -Url $DpsUrl -DpsName $DpsName -Location $AzureLocation
+    $DpsApiVersion = if ($DisableDpsLocalAuth) { $script:DpsLocalAuthApiVersion } else { $script:DpsControlPlaneApiVersion }
+    $DpsUrl = "$(Get-DpsArmHost -Location $AzureLocation)$ResourceGroupId/providers/Microsoft.Devices/provisioningServices/$($DpsName)?api-version=$DpsApiVersion"
+    $AzureDps = New-AzIotDpsWithSystemIdentity -Url $DpsUrl -DpsName $DpsName -Location $AzureLocation -DisableLocalAuth:$DisableDpsLocalAuth
+    Set-DpsServiceEndpoint -ResourceGroup $ResourceGroup -DpsName $DpsName -HostName $AzureDps.properties.serviceOperationsHostName -LocalAuthDisabled ([bool]$DisableDpsLocalAuth)
 
     $IotHubId = "$ResourceGroupId/providers/Microsoft.Devices/IotHubs/$IotHubName"
     $IotHubUrl = "https://management.azure.com$($IotHubId)?api-version=$($script:IotHubMqttv5ApiVersion)"
@@ -154,6 +167,13 @@ function New-AzIotMqttv5TestEnvironment {
 
     $AzureAdrPolicy = Connect-AzIotHubAndDpsToAdr -SubscriptionId $AzureSubscriptionId -ResourceGroup $ResourceGroup `
         -Location $AzureLocation -IotHub $AzureIoTHub -Dps $AzureDps
+
+    if ($DisableDpsLocalAuth) {
+        # After every write of the DPS, any of which could have dropped disableLocalAuth.
+        Assert-DpsLocalAuthDisabled -DpsId $AzureDps.id -DpsName $DpsName -Location $AzureLocation
+        Grant-DpsDataContributor -AzureAccount $AzureAccount -DpsId $AzureDps.id -DpsName $DpsName -ResourceGroup $ResourceGroup `
+            -ServicePrincipalIds $DataPlaneServicePrincipalIds
+    }
 
     $ConsumerGroupsUrl = "https://management.azure.com$IotHubId/eventHubEndpoints/events/ConsumerGroups"
     $ExistingConsumerGroups = @((Invoke-AzRest -Url "$($ConsumerGroupsUrl)?api-version=$($script:IotHubMqttv5ApiVersion)").value | %{ $_.name })
@@ -207,7 +227,7 @@ function New-AzIotMqttv5TestEnvironment {
 
     $TestEnvInfo.Dps.ResourceGroup = $ResourceGroup
     $TestEnvInfo.Dps.AdrPolicy = $AzureAdrPolicy
-    Set-TestEnvironmentDpsInfo -DpsInfo $TestEnvInfo.Dps -Dps $AzureDps -ResourceGroup $ResourceGroup -DpsName $DpsName -LinkedIotHubFqdn $ServiceFqdn
+    Set-TestEnvironmentDpsInfo -DpsInfo $TestEnvInfo.Dps -Dps $AzureDps -ResourceGroup $ResourceGroup -DpsName $DpsName -LinkedIotHubFqdn $ServiceFqdn -LocalAuthDisabled:$DisableDpsLocalAuth
 
     if ($DpsSymmKeyGroupEnrollmentDevices -gt 0) {
         $EnrollmentGroup = Add-DpsSymmetricKeyEnrollmentGroup -ResourceGroup $ResourceGroup -DpsName $DpsName `
