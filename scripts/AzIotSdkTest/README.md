@@ -255,7 +255,8 @@ Limits:
 * Pipelines in this repository keep a keyed DPS; none passes
   `-DisableDpsLocalAuth` by default. `vsts/validate-keyless-dps.yaml`, run on
   demand, creates a keyless DPS, checks that shared access keys are refused,
-  and registers symmetric-key and X.509 devices (individual and group) on it.
+  and registers symmetric-key and X.509 devices (individual and group) on it;
+  it also creates a keyless MQTT v5 environment unless `includeMqttv5` is false.
 
 ## ARM requests
 

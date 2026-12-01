@@ -10,10 +10,11 @@ parameters:
 - name: azureLocation
   type: string
   default: 'eastus2euap'
-# Also creates a keyless MQTT v5 environment (IoT Hub, ADR namespace and DPS) and checks its DPS.
+# Also creates a keyless MQTT v5 environment (IoT Hub, ADR namespace and DPS) and checks its DPS,
+# which covers the ADR link writes on a DPS without local authentication.
 - name: includeMqttv5
   type: boolean
-  default: false
+  default: true
 
 variables:
   Horton.FrameworkRoot: $(Build.SourcesDirectory)
