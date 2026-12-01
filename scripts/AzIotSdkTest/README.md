@@ -192,12 +192,13 @@ only; pass both for an environment without any service key.
 Import-Module ./scripts/AzIotSdkTest
 az login   # or an AzureCLI@2 step with a workload identity service connection
 
-$Env = New-AzIotTestEnvironment -DisableDpsLocalAuth -DisableLocalAuth `
+$TestEnvInfo = New-AzIotTestEnvironment -DisableDpsLocalAuth -DisableLocalAuth `
     -DpsSymmKeyIndividualEnrollments 1 -DpsX509IndividualEnrollments 1 `
     -DpsSymmKeyGroupEnrollmentDevices 1 -DpsX509GroupEnrollmentDevices 1 `
+    -IotHubX509ThumbprintDevices 1 `
     -DataPlaneServicePrincipalIds <pipeline-identity-object-id>
-$Env.Dps.LocalAuthDisabled   # True; $Env.Dps.ConnectionString is empty
-New-AzIotCSDKE2ETestConfig -TestEnvInfo $Env -Target bash -OutFile e2e.sh
+$TestEnvInfo.Dps.LocalAuthDisabled   # True; $TestEnvInfo.Dps.ConnectionString is empty
+New-AzIotNetSDKE2ETestConfig -TestEnvInfo $TestEnvInfo -Target bash -OutFile e2e.sh
 
 # MQTT v5 hub:
 $Mqttv5 = New-AzIotMqttv5TestEnvironment -DisableDpsLocalAuth -DisableLocalAuth -DpsSymmKeyGroupEnrollmentDevices 1
