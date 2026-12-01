@@ -397,7 +397,15 @@ function Invoke-AzRest {
         }
 
         if ($AllowFailure) {
-            $Response = az @Arguments 2>$null
+            # As below: under 'Stop', Windows PowerShell 5.1 would throw on the redirected stderr.
+            $CallerErrorActionPreference = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $Response = az @Arguments 2>$null
+            }
+            finally {
+                $ErrorActionPreference = $CallerErrorActionPreference
+            }
             if ($LASTEXITCODE -ne 0) {
                 $global:LASTEXITCODE = 0
                 return $null

@@ -50,8 +50,14 @@ jobs:
             throw "The environment reports a DPS with local authentication enabled or a DPS connection string."
         }
 
+        # Same ARM host and api-version as the module created the DPS with: canary locations use
+        # their regional host, which needs the token audience stated.
+        $Location = '${{ parameters.azureLocation }}'
+        $ArmHost = if ($Location -like '*euap') { "https://$Location.management.azure.com" } else { 'https://management.azure.com' }
+        $ApiVersion = if ($env:DPS_LOCAL_AUTH_API_VERSION) { $env:DPS_LOCAL_AUTH_API_VERSION } else { '2026-11-01' }
         $DpsId = az iot dps show --name $Dps.GetName() --resource-group $ResourceGroup --query id -o tsv --only-show-errors
-        $DisableLocalAuth = az rest --method GET --url "https://management.azure.com$($DpsId)?api-version=2026-11-01" --query properties.disableLocalAuth -o tsv --only-show-errors
+        $DisableLocalAuth = az rest --method GET --url "$ArmHost$($DpsId)?api-version=$ApiVersion" --resource 'https://management.azure.com/' `
+            --query properties.disableLocalAuth -o tsv --only-show-errors
         Write-Host "DPS $($Dps.GetName()) properties.disableLocalAuth = $DisableLocalAuth"
         if ($DisableLocalAuth -ne 'true') { throw "DPS $($Dps.GetName()) does not have disableLocalAuth=true." }
 
