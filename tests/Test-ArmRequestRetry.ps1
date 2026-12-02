@@ -93,6 +93,13 @@ Reset-Stub (@(1..4 | %{ @{ Error = $ThrottledIdentityOperation } }) + @('{"name"
 $Result = & $Module { param($Url) New-AzArmResource -Url $Url -Step 'ADR namespace' -Body @{ location = 'x' } } $Url
 Assert ($Result.id -eq '/ns' -and $Stub.Calls.Count -eq 7) "arm-resource: expected the resource after 7 calls, got '$($Result | ConvertTo-Json -Compress)' after $($Stub.Calls.Count)."
 
+# New-AzArmResource: a create whose answer was lost to a 504 is rejected with 409
+# ResourceProvisioningInProgress while it still provisions; that is retried, then waited for.
+$GatewayTimeout = 'ERROR: Gateway Timeout({"error":{"code":"GatewayTimeout","message":"The gateway did not receive a response from ''Microsoft.DeviceRegistry'' within the specified time period."}})'
+$InProgress = 'ERROR: Conflict({"error":{"code":"ResourceProvisioningInProgress","message":"Resource Namespace ''ns'' is in provisioning state ''Accepted''."}})'
+Reset-Stub @(@{ Error = $GatewayTimeout }, @{ Error = $InProgress }, '{"name":"ns"}', '{"properties":{"provisioningState":"Succeeded"}}', '{"name":"ns","id":"/ns"}')
+$Result = & $Module { param($Url) New-AzArmResource -Url $Url -Step 'ADR namespace' -Body @{ location = 'x' } } $Url
+Assert ($Result.id -eq '/ns' -and $Stub.Calls.Count -eq 5 -and @($Stub.Calls | ?{ $_ -match '--method PUT' }).Count -eq 3) "arm-resource-in-progress: expected 3 PUTs and the resource after 5 calls, got '$($Result | ConvertTo-Json -Compress)' after $($Stub.Calls.Count): $($Stub.Calls -join ' | ')"
 # The api-version check lists each type at its api-version, on the host the module uses for it.
 Reset-Stub @('{"value":[]}', '{"value":[]}')
 & $Module { Assert-AzArmApiVersionAvailable -SubscriptionId 's' -ResourceTypes @(
