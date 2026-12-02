@@ -586,7 +586,9 @@ function New-AzArmResource {
         [int]$TimeoutSeconds = 1200
     )
 
-    $Pattern = "$($script:ArmTransientPattern)|$($script:IdentityTransientPattern)"
+    # A PUT whose answer was lost (a 504 from the gateway, a dropped connection) can still be
+    # provisioning, and ARM rejects the retry with 409 ResourceProvisioningInProgress until it settles.
+    $Pattern = "$($script:ArmTransientPattern)|$($script:IdentityTransientPattern)|ResourceProvisioningInProgress"
     if ($RetryOnPattern) { $Pattern = "$Pattern|$RetryOnPattern" }
 
     Invoke-WithRetry -Step "Create $Step" -RetryOnPattern $Pattern -Command {
