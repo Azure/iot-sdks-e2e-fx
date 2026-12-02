@@ -49,6 +49,11 @@ public class ModuleGlue
     HashMap<String, ModuleClient> _map = new HashMap<>();
     int _clientCount = 0;
 
+    // How long an individual SDK operation is allowed to take. This has to stay below both the eventbus send timeout
+    // in MainApiVerticle and the test runner's default_api_timeout (150s), so that a slow operation is reported by the
+    // SDK, which knows what actually went wrong, rather than by one of the layers wrapping it, which do not.
+    private static final int OPERATION_TIMEOUT_MILLIS = 120 * 1000;
+
     public void connectFromEnvironment(String transportType, Handler<AsyncResult<ConnectResponse>> handler)
     {
         System.out.printf("ConnectFromEnvironment called with transport %s%n", transportType);
@@ -158,6 +163,50 @@ public class ModuleGlue
     {
         this._closeConnection(connectionId);
         handler.handle(Future.succeededFuture());
+    }
+
+    public void disconnect2(String connectionId, Handler<AsyncResult<Void>> handler)
+    {
+        System.out.printf("Disconnect2 for %s%n", connectionId);
+
+        ModuleClient client = getClient(connectionId);
+        if (client == null)
+        {
+            handler.handle(Future.failedFuture(new MainApiException(500, "invalid connection id")));
+            return;
+        }
+
+        // Unlike disconnect, the client stays in the map so connect2 can reopen it
+        // under the same connectionId.  A pending waitForDesiredPropertyPatch long
+        // poll is deliberately left registered: callers reconnect in the middle of
+        // one and expect it to survive.
+        this._deviceTwinStatusCallback.setHandler(null);
+        client.close();
+        handler.handle(Future.succeededFuture());
+    }
+
+    public void connect2(String connectionId, Handler<AsyncResult<Void>> handler)
+    {
+        System.out.printf("Connect2 for %s%n", connectionId);
+
+        ModuleClient client = getClient(connectionId);
+        if (client == null)
+        {
+            handler.handle(Future.failedFuture(new MainApiException(500, "invalid connection id")));
+            return;
+        }
+
+        try
+        {
+            // close() drops the client's twin and direct method state, so the
+            // caller has to re-enable those features after reconnecting.
+            client.open(true);
+            handler.handle(Future.succeededFuture());
+        }
+        catch (Exception e)
+        {
+            handler.handle(Future.failedFuture(e));
+        }
     }
 
     public void enableInputMessages(String connectionId, Handler<AsyncResult<Void>> handler)
@@ -618,7 +667,7 @@ public class ModuleGlue
             this._deviceTwinStatusCallback.setHandler(handler);
             try
             {
-                client.updateReportedProperties(reportedProperties, 5 * 60 * 1000);
+                client.updateReportedProperties(reportedProperties, OPERATION_TIMEOUT_MILLIS);
                 handler.handle(Future.succeededFuture());
             }
             catch (Exception e)

@@ -1,9 +1,7 @@
 parameters:
-  azure_location: 'centraluseuap'
+  azure_location: 'eastus2euap'
 
 steps:
-- checkout: none
-
 - template: steps-ensure-e2e-fx-repo.yaml
 
 - task: AzureCLI@2
@@ -12,7 +10,7 @@ steps:
     scriptType: 'ps'
     scriptLocation: 'inlineScript'
     inlineScript: |
-      Import-Module "$(Horton.FrameworkRoot)/scripts/Azure.Iot.Sdk.Test.psm1"
+      Import-Module "$(Horton.FrameworkRoot)/scripts/AzIotSdkTest/AzIotSdkTest.psd1"
 
       $ResourceGroupName = New-AzureResourceGroupName -OutFile "test_config/azure-resource-group-name.txt"
       $TestEnvInfo = New-AzIotTestEnvironment -AzureLocation "${{ parameters.azure_location }}" -ResourceGroup $ResourceGroupName -NoDps -AddContainerRegistry -EnableFileUpload
@@ -23,3 +21,11 @@ steps:
   artifact: test_config
   displayName: Publish artifact (test config)
   condition: always()
+
+- task: ms.vss-governance-buildtask.governance-build-task-component-detection.ComponentGovernanceComponentDetection@0
+  displayName: 'Component Detection'
+  inputs:
+    sourceScanPath: '$(Build.ArtifactStagingDirectory)' # Scan an empty directory so that component governance is effectively disabled
+    alertWarningLevel: Never
+    # This pipeline uses packages that may not be included in shipped packages, so do not file component governance alerts for out-of-date components. Component governance is
+    # still run in CI pipelines to catch component governance issues in shipped packages.

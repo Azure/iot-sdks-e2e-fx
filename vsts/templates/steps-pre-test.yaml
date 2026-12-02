@@ -3,8 +3,6 @@ parameters:
   repo_address: $(IOTHUB-E2E-REPO-ADDRESS)
   repo_user: $(IOTHUB-E2E-REPO-USER)
   repo_password: $(IOTHUB-E2E-REPO-PASSWORD)
-  image_edgeHub: mcr.microsoft.com/azureiotedge-hub:1.4
-  image_edgeAgent: mcr.microsoft.com/azureiotedge-agent:1.4
   image_friendMod: $(IOTHUB-E2E-REPO-ADDRESS)/default-friend-module:$(Architecture)-v2
   image_testMod: ''
   test_image_tag: ''
@@ -16,9 +14,24 @@ steps:
   condition: and(succeeded(), ne(variables['skipTest'],'yes'), eq(variables['deploymentType'], 'iotedge'))
 
 - bash: |
-    docker login -u ${{ parameters.repo_user }} -p ${{ parameters.repo_password }} ${{ parameters.repo_address }} 
+    # docker login to ACR can transiently time out ("request canceled while
+    # waiting for connection").  Retry with backoff so a single network blip
+    # does not fail the whole job.
+    retry() {
+      local max=5 delay=10 n=1
+      until "$@"; do
+        if [ "$n" -ge "$max" ]; then
+          echo "Command failed after $n attempts: $1" >&2
+          return 1
+        fi
+        echo "Attempt $n failed. Retrying in ${delay}s..." >&2
+        sleep "$delay"
+        n=$((n + 1))
+      done
+    }
+    retry docker login -u ${{ parameters.repo_user }} -p ${{ parameters.repo_password }} ${{ parameters.repo_address }}
     if [ $(which sudo) ]; then 
-      sudo docker login -u ${{ parameters.repo_user }} -p ${{ parameters.repo_password }} ${{ parameters.repo_address }} 
+      retry sudo docker login -u ${{ parameters.repo_user }} -p ${{ parameters.repo_password }} ${{ parameters.repo_address }}
     fi
   displayName: 'docker login'
   condition: and(succeeded(), ne(variables['skipTest'],'yes'), eq(variables['usesDocker'], 'yes'))

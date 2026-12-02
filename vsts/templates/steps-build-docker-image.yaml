@@ -12,6 +12,14 @@ parameters:
 steps:
 - template: steps-ensure-e2e-fx-repo.yaml
 
+- task: ms.vss-governance-buildtask.governance-build-task-component-detection.ComponentGovernanceComponentDetection@0
+  displayName: 'Component Detection'
+  inputs:
+    sourceScanPath: '$(Build.ArtifactStagingDirectory)' # Scan an empty directory so that component governance is effectively disabled
+    alertWarningLevel: Never
+    # This pipeline uses packages that may not be included in shipped packages, so do not file component governance alerts for out-of-date components. Component governance is
+    # still run in CI pipelines to catch component governance issues in shipped packages.
+
 - powershell: |
     function IsEmpty($s) { ( ($s -eq $null) -or ( $s -eq "" ) -or ( $s.StartsWith("$") ) ) } 
 
@@ -165,7 +173,22 @@ steps:
       )
 
 - bash: |
-    docker login -u ${{ parameters.repo_user }} -p ${{ parameters.repo_password }} ${{ parameters.repo_address }} 
+    # docker login to ACR can transiently time out ("request canceled while
+    # waiting for connection").  Retry with backoff so a single network blip
+    # does not fail the whole job.
+    retry() {
+      local max=5 delay=10 n=1
+      until "$@"; do
+        if [ "$n" -ge "$max" ]; then
+          echo "Command failed after $n attempts." >&2
+          return 1
+        fi
+        echo "Attempt $n failed. Retrying in ${delay}s..." >&2
+        sleep "$delay"
+        n=$((n + 1))
+      done
+    }
+    retry docker login -u ${{ parameters.repo_user }} -p ${{ parameters.repo_password }} ${{ parameters.repo_address }}
   displayName: 'docker login'
   condition: and(succeeded(), eq(variables['buildImage'],'yes'))
 
@@ -176,6 +199,9 @@ steps:
     IOTHUB_E2E_REPO_ADDRESS: $(IOTHUB-E2E-REPO-ADDRESS)
     IOTHUB_E2E_REPO_USER: $(IOTHUB-E2E-REPO-USER)
     IOTHUB_E2E_REPO_PASSWORD: $(IOTHUB-E2E-REPO-PASSWORD)
+    # Public npm registries are blocked on Microsoft-managed agents; node docker builds
+    # pull packages through the CFS-protected feed (forwarded into the build by horton_build.py).
+    NPM_REGISTRY: https://packagefeedproxy.microsoft.io/npm/
   condition: and(succeeded(), eq(variables['buildImage'],'yes'))
 
 - bash: |
@@ -188,17 +214,89 @@ steps:
     NODE_BRANCH="main"
 
     echo "Resolving commit SHA for ${NODE_REPO} @ ${NODE_BRANCH}..."
-    COMMIT_SHA=$(curl -sf "https://api.github.com/repos/${NODE_REPO}/git/refs/heads/${NODE_BRANCH}" | python3 -c "import sys,json; print(json.load(sys.stdin)['object']['sha'])")
+    # Resolve over the git protocol, not api.github.com.  The REST API allows
+    # only 60 anonymous requests per hour per source IP, shared by every job on
+    # the hosted pool, and the build then dies with a 403 that has nothing to do
+    # with the change under test.  git ls-remote is not part of that budget and
+    # needs no credential for a public repo.  Still retried, because the network
+    # can blip.
+    #
+    # GIT_TERMINAL_PROMPT=0 so an unreachable repo fails instead of blocking on
+    # a credential prompt nobody can answer.
+    COMMIT_SHA=""
+    for attempt in 1 2 3 4 5; do
+      COMMIT_SHA=$(GIT_TERMINAL_PROMPT=0 git ls-remote "https://github.com/${NODE_REPO}" "refs/heads/${NODE_BRANCH}" | awk 'NR==1 {print $1}' || true)
+      if [ -n "${COMMIT_SHA}" ]; then
+        break
+      fi
+      echo "Attempt ${attempt}: could not resolve ${NODE_BRANCH} in ${NODE_REPO}." >&2
+      sleep $((attempt * 10))
+    done
+    if [ -z "${COMMIT_SHA}" ]; then
+      echo "ERROR: failed to resolve commit SHA for ${NODE_REPO} @ ${NODE_BRANCH} after 5 attempts." >&2
+      exit 1
+    fi
     echo "Commit SHA: ${COMMIT_SHA}"
 
+    echo "npm registry for ${IMAGE_NAME}: ${NPM_REGISTRY:-https://registry.npmjs.org/ (default)}"
     echo "Building ${IMAGE_NAME}..."
-    docker build \
-      --tag "${IMAGE_NAME}" \
-      --file "${DOCKERFILE}" \
-      --build-arg HORTON_REPO="${NODE_REPO}" \
-      --build-arg HORTON_COMMIT_NAME="${NODE_BRANCH}" \
-      --build-arg HORTON_COMMIT_SHA="${COMMIT_SHA}" \
-      "${CONTEXT}"
+    # The `lerna bootstrap --hoist` layer installs ~640 packages and prints
+    # nothing at all while it does it.  Healthy runs sit silent there for
+    # 8-27 minutes; when the feed degrades it can sit silent indefinitely, and
+    # with no bound the step simply consumes whatever is left of the job and is
+    # killed without an error of its own.  Bound the build and retry it, so a
+    # stall is reported as a stall and a one-off blip costs one attempt instead
+    # of the whole run.
+    #
+    # 40 minutes is comfortably above the slowest healthy run seen (33m) and
+    # fits the job budget twice over: ~22 minutes of checkout and language
+    # image, plus two attempts and the push, stays inside the 120 minute job
+    # timeout.  An attempt can take up to a minute longer than the bound,
+    # because --kill-after gives docker that long to tear down after SIGTERM
+    # before it is killed outright; two attempts are therefore ~82 minutes at
+    # worst.  The retry is cheap because the layers completed by the first
+    # attempt are still in the local image cache, so a second attempt resumes
+    # at the layer that stalled rather than rebuilding from scratch.
+    BUILD_TIMEOUT_SECONDS="${BUILD_TIMEOUT_SECONDS:-2400}"
+    ATTEMPTS=2
+
+    build_friend_module() {
+      timeout --signal=TERM --kill-after=60 "${BUILD_TIMEOUT_SECONDS}" \
+        docker build \
+          --tag "${IMAGE_NAME}" \
+          --file "${DOCKERFILE}" \
+          --build-arg HORTON_REPO="${NODE_REPO}" \
+          --build-arg HORTON_COMMIT_NAME="${NODE_BRANCH}" \
+          --build-arg HORTON_COMMIT_SHA="${COMMIT_SHA}" \
+          --build-arg NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmjs.org/}" \
+          "${CONTEXT}"
+    }
+
+    built=0
+    attempt=1
+    while [ "${attempt}" -le "${ATTEMPTS}" ]; do
+      echo "Build attempt ${attempt} of ${ATTEMPTS}..."
+      set +e
+      build_friend_module
+      rc=$?
+      set -e
+      if [ "${rc}" -eq 0 ]; then
+        built=1
+        break
+      fi
+      # 124, or 137 after --kill-after, is `timeout` reporting that it had to
+      # stop the build itself.
+      if [ "${rc}" -eq 124 ] || [ "${rc}" -eq 137 ]; then
+        echo "Build did not finish within ${BUILD_TIMEOUT_SECONDS}s and was stopped." >&2
+      else
+        echo "Build failed with exit code ${rc}." >&2
+      fi
+      attempt=$((attempt + 1))
+    done
+    if [ "${built}" != "1" ]; then
+      echo "ERROR: could not build ${IMAGE_NAME} after ${ATTEMPTS} attempts." >&2
+      exit 1
+    fi
 
     echo "Pushing ${IMAGE_NAME}..."
     docker push "${IMAGE_NAME}"
@@ -206,5 +304,8 @@ steps:
   displayName: "build and push default-friend-module"
   env:
     IOTHUB_E2E_REPO_ADDRESS: $(IOTHUB-E2E-REPO-ADDRESS)
+    # Public npm registries are blocked on Microsoft-managed agents; build the node image
+    # against the CFS-protected feed.
+    NPM_REGISTRY: https://packagefeedproxy.microsoft.io/npm/
   condition: and(succeeded(), eq(variables['buildImage'],'yes'))
 
