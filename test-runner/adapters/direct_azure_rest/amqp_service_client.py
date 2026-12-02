@@ -8,6 +8,8 @@ import json
 from .. import adapter_config
 from urllib.parse import quote_plus
 from connection_string import connection_string_to_dictionary, generate_auth_token
+from entra_authorization import get_iothub_credential
+from azure.core.credentials import AccessToken
 import uamqp
 
 logger = logging.getLogger(__name__)
@@ -26,22 +28,53 @@ def _build_iothub_amqp_endpoint(config):
     return endpoint
 
 
+IOTHUB_TOKEN_SCOPE = "https://iothubs.azure.net/.default"
+
+
+def _build_iothub_entra_auth(host_name, credential):
+    """
+    CBS authorization with a Microsoft Entra token, as azure-iot-hub (IoTHubAmqpClientTokenAuth)
+    sends it: type "bearer", token "Bearer <access token>", audience the token scope.
+    """
+
+    async def get_token():
+        access_token = credential.get_token(IOTHUB_TOKEN_SCOPE)
+        return AccessToken("Bearer " + access_token.token, access_token.expires_on)
+
+    return uamqp.authentication.JWTTokenAsync(
+        audience=IOTHUB_TOKEN_SCOPE,
+        uri="amqps://" + host_name,
+        get_token=get_token,
+        token_type=b"bearer",
+    )
+
+
 class AmqpServiceClient:
     async def connect(self, service_connection_string):
         self.config = connection_string_to_dictionary(service_connection_string)
-        self.endpoint = _build_iothub_amqp_endpoint(self.config)
+        self.credential = get_iothub_credential()
+        if self.credential:
+            self.endpoint = self.config["HostName"]
+        else:
+            self.endpoint = _build_iothub_amqp_endpoint(self.config)
 
         send_operation = "/messages/devicebound"
         send_target = "amqps://" + self.endpoint + send_operation
         logger.info("send target: {}".format(send_target))
         self.send_client = uamqp.async_ops.client_async.SendClientAsync(
-            send_target, debug=True
+            send_target, auth=self._create_auth(), debug=True
         )
 
         self.blob_status_receive_client = None
         self.blob_status_receive_iter = None
 
         adapter_config.logger("AMQP service client connected")
+
+    def _create_auth(self):
+        # None: the shared access key is in the endpoint. One per link, as each holds its own CBS session.
+        if self.credential:
+            return _build_iothub_entra_auth(self.config["HostName"], self.credential)
+        return None
 
     async def disconnect(self):
         if self.send_client:
@@ -78,7 +111,9 @@ class AmqpServiceClient:
             )
 
             self.blob_status_receive_client = uamqp.async_ops.client_async.ReceiveClientAsync(
-                blob_status_receive_source, timeout=120000  # 120 second receive timeout
+                blob_status_receive_source,
+                auth=self._create_auth(),
+                timeout=120000,  # 120 second receive timeout
             )
             self.blob_status_receive_iter = (
                 self.blob_status_receive_client.receive_messages_iter_async()

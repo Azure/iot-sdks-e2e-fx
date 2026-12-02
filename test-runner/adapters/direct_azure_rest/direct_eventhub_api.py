@@ -6,6 +6,8 @@ import ast
 import datetime
 import threading
 from azure.eventhub.aio import EventHubConsumerClient
+from connection_string import connection_string_to_dictionary
+from entra_authorization import get_eventhub_async_credential, read_pipeline_variable
 from ..adapter_config import logger
 
 # The listener below talks to the IoT Hub built-in Event Hub endpoint. Transient
@@ -61,10 +63,29 @@ class EventHubApi:
         )
         self.received_events = asyncio.Queue()
 
-        # Create a consumer client for the IoT Hub's built-in Event Hub endpoint.
-        self.consumer_client = EventHubConsumerClient.from_connection_string(
-            self.eventhub_connection_string, consumer_group="$Default"
+        # Parallel jobs each get their own consumer group: Event Hubs allows five readers per
+        # partition per consumer group.
+        consumer_group = (
+            read_pipeline_variable("IOTHUB_E2E_EVENTHUB_CONSUMER_GROUP") or "$Default"
         )
+        logger("EventHubApi: consumer group {}".format(consumer_group))
+        credential = get_eventhub_async_credential()
+        if credential:
+            # "Endpoint=sb://<namespace>/;EntityPath=<name>" of the Event Hub telemetry is routed to.
+            config = connection_string_to_dictionary(self.eventhub_connection_string)
+            self.consumer_client = EventHubConsumerClient(
+                fully_qualified_namespace=config["Endpoint"]
+                .replace("sb://", "")
+                .rstrip("/"),
+                eventhub_name=config["EntityPath"],
+                consumer_group=consumer_group,
+                credential=credential,
+            )
+        else:
+            # Create a consumer client for the IoT Hub's built-in Event Hub endpoint.
+            self.consumer_client = EventHubConsumerClient.from_connection_string(
+                self.eventhub_connection_string, consumer_group=consumer_group
+            )
 
         await self.start_new_listener()
 

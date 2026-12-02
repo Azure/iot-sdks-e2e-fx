@@ -706,6 +706,13 @@ function New-AzIotHortonTestConfig {
     Generates a bash or PowerShell script that exports the environment variables required by Horton,
     including the IoT Hub connection string and Azure Container Registry credentials.
 
+    When the hub routes telemetry to an Event Hub (New-AzIotTestEnvironment -RouteTelemetryToEventHub),
+    IOTHUB_E2E_EVENTHUB_CONNECTION_STRING names that Event Hub, without a key, and
+    IOTHUB_E2E_EVENTHUB_READABLE_AFTER_UNIX_SECONDS says when its readers' roles apply, and
+    IOTHUB_E2E_EVENTHUB_CONSUMER_GROUPS lists its consumer groups other than $Default. When the hub
+    has local authentication disabled, IOTHUB_E2E_LOCAL_AUTH_DISABLED is "true": the pipeline then
+    passes Microsoft Entra access tokens to the tests.
+
     .PARAMETER TestEnvInfo
     The TestEnvironmentInfo object returned by New-AzIotTestEnvironment (with -AddContainerRegistry).
 
@@ -739,25 +746,30 @@ function New-AzIotHortonTestConfig {
     $AcrUsername = $TestEnvInfo.ContainerRegistry[0].Username
     $AcrPassword = $TestEnvInfo.ContainerRegistry[0].Password
 
+    $Values = [ordered]@{
+        IOTHUB_E2E_CONNECTION_STRING = $TestEnvInfo.IotHub.ConnectionString
+        IOTHUB_E2E_EVENTHUB_CONNECTION_STRING = $TestEnvInfo.IotHub.EventHub.ConnectionString
+        IOTHUB_E2E_LOCAL_AUTH_DISABLED = "$([bool]$TestEnvInfo.IotHub.LocalAuthDisabled)".ToLowerInvariant()
+        IOTHUB_E2E_REPO_ADDRESS = $AcrLoginServer
+        IOTHUB_E2E_REPO_USER = $AcrUsername
+        IOTHUB_E2E_REPO_PASSWORD = $AcrPassword
+        AZURE_RESOURCE_GROUP = $TestEnvInfo.AzureResourceGroup
+    }
+    $TelemetryEventHub = $TestEnvInfo.IotHub.TelemetryEventHub
+    if ($null -ne $TelemetryEventHub) {
+        $Values['IOTHUB_E2E_EVENTHUB_CONNECTION_STRING'] = $TelemetryEventHub.GetConnectionString()
+        $Values['IOTHUB_E2E_EVENTHUB_READABLE_AFTER_UNIX_SECONDS'] = $TelemetryEventHub.ReadableAfterUnixSeconds
+        # $Default is left out: the rendered double-quoted value would expand it.
+        $ConsumerGroups = @($TelemetryEventHub.ConsumerGroups | ?{ $_ -and $_ -ne '$Default' })
+        if ($ConsumerGroups.Count -gt 0) {
+            $Values['IOTHUB_E2E_EVENTHUB_CONSUMER_GROUPS'] = $ConsumerGroups -join ','
+        }
+    }
+
     if ($Target -eq "powershell") {
-        $Lines = @(
-            "`$env:IOTHUB_E2E_CONNECTION_STRING = `"$($TestEnvInfo.IotHub.ConnectionString)`""
-            "`$env:IOTHUB_E2E_EVENTHUB_CONNECTION_STRING = `"$($TestEnvInfo.IotHub.EventHub.ConnectionString)`""
-            "`$env:IOTHUB_E2E_REPO_ADDRESS = `"$AcrLoginServer`""
-            "`$env:IOTHUB_E2E_REPO_USER = `"$AcrUsername`""
-            "`$env:IOTHUB_E2E_REPO_PASSWORD = `"$AcrPassword`""
-            "`$env:AZURE_RESOURCE_GROUP = `"$($TestEnvInfo.AzureResourceGroup)`""
-        )
+        $Lines = @($Values.Keys | %{ "`$env:$_ = `"$($Values[$_])`"" })
     } else { # bash
-        $Lines = @(
-            "#!/bin/bash"
-            "export IOTHUB_E2E_CONNECTION_STRING=`"$($TestEnvInfo.IotHub.ConnectionString)`""
-            "export IOTHUB_E2E_EVENTHUB_CONNECTION_STRING=`"$($TestEnvInfo.IotHub.EventHub.ConnectionString)`""
-            "export IOTHUB_E2E_REPO_ADDRESS=`"$AcrLoginServer`""
-            "export IOTHUB_E2E_REPO_USER=`"$AcrUsername`""
-            "export IOTHUB_E2E_REPO_PASSWORD=`"$AcrPassword`""
-            "export AZURE_RESOURCE_GROUP=`"$($TestEnvInfo.AzureResourceGroup)`""
-        )
+        $Lines = @("#!/bin/bash") + @($Values.Keys | %{ "export $_=`"$($Values[$_])`"" })
     }
 
     $Content = $($Lines -join "`n") + "`n"

@@ -1,5 +1,12 @@
 parameters:
-  azure_location: 'eastus2euap'
+- name: azure_location
+  type: string
+  default: 'eastus2euap'
+# Creates the hub with local authentication disabled: tests then use Microsoft Entra ID for the
+# service APIs and read telemetry from an Event Hub it is routed to (steps-load-test-config.yaml).
+- name: disable_local_auth
+  type: boolean
+  default: false
 
 steps:
 - template: steps-ensure-e2e-fx-repo.yaml
@@ -13,7 +20,13 @@ steps:
       Import-Module "$(Horton.FrameworkRoot)/scripts/AzIotSdkTest/AzIotSdkTest.psd1"
 
       $ResourceGroupName = New-AzureResourceGroupName -OutFile "test_config/azure-resource-group-name.txt"
-      $TestEnvInfo = New-AzIotTestEnvironment -AzureLocation "${{ parameters.azure_location }}" -ResourceGroup $ResourceGroupName -NoDps -AddContainerRegistry -EnableFileUpload
+      $LocalAuthArgs = @{}
+      if ('${{ parameters.disable_local_auth }}' -eq 'true') {
+        # Event Hubs allows five readers per partition per consumer group; steps-load-test-config.yaml
+        # gives each parallel test job one of these.
+        $LocalAuthArgs = @{ DisableLocalAuth = $true; RouteTelemetryToEventHub = $true; TelemetryEventHubConsumerGroups = @(1..12 | %{ "horton-$_" }) }
+      }
+      $TestEnvInfo = New-AzIotTestEnvironment -AzureLocation "${{ parameters.azure_location }}" -ResourceGroup $ResourceGroupName -NoDps -AddContainerRegistry -EnableFileUpload @LocalAuthArgs
       New-AzIotHortonTestConfig -TestEnvInfo $TestEnvInfo -Target bash -OutFile test_config/set_horton_env_vars.sh
   displayName: Create Azure Resources and Test Config
 

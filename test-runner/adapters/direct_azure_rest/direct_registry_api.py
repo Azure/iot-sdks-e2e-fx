@@ -4,6 +4,7 @@
 from ..abstract_iothub_apis import AbstractRegistryApi
 from ..decorators import emulate_async
 from azure.iot.hub import IoTHubRegistryManager, models
+from entra_authorization import create_iothub_service_client
 
 
 class RegistryApi(AbstractRegistryApi):
@@ -11,8 +12,8 @@ class RegistryApi(AbstractRegistryApi):
         self.registry_manager = None
 
     async def connect(self, service_connection_string):
-        self.registry_manager = IoTHubRegistryManager.from_connection_string(
-            service_connection_string
+        self.registry_manager = create_iothub_service_client(
+            IoTHubRegistryManager, service_connection_string
         )
 
     async def disconnect(self):
