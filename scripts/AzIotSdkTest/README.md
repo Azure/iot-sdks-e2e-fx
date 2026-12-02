@@ -70,7 +70,8 @@ New-AzIotTestEnvironment -ResourceGroup <name> -Permanent -DisableLocalAuth `
   (`rg-iot-sdk-e2e-`), so an untagged copy is not deleted either.
 * `-DataPlaneServicePrincipalIds` grants the CI identities IoT Hub Data
   Contributor on the hub and, with `-RouteTelemetryToEventHub`, Azure Event Hubs
-  Data Receiver on the telemetry Event Hub.
+  Data Receiver on the telemetry Event Hub, and, with `-DisableDpsLocalAuth`, Device
+  Provisioning Service Data Contributor on the DPS.
 * The functions create resources; they do not update existing ones. To rebuild
   an environment, delete the resource group or use a new name.
 
@@ -127,9 +128,12 @@ Remove-AzIotStaleTestDevices -ResourceGroup <rg> -IotHubName <hub> -DpsName <dps
   (a test deleted only that) are deleted too, aged by their ADR change time,
   unless their namespace is also linked to another hub or DPS.
 * The hub and ADR are called with Microsoft Entra ID, so this works with local
-  authentication disabled. The DPS is called with its key. Roles: IoT Hub Data
-  Contributor on the hub, a role that reads the hub and lists the DPS keys
-  (e.g. Contributor), and, on linked ADR namespaces,
+  authentication disabled. The DPS is called with its key, or with Microsoft
+  Entra ID when its local authentication is disabled (see
+  [Keyless DPS](#keyless-dps)). Roles: IoT Hub Data Contributor on the hub, a
+  role that reads the hub and lists the DPS keys (e.g. Contributor), or Device
+  Provisioning Service Data Contributor on a keyless DPS, and, on linked ADR
+  namespaces,
   `Microsoft.DeviceRegistry/namespaces/read` and
   `namespaces/registryDevices/read` and `/delete` (e.g. Azure Device Registry
   Administrator; Azure Device Registry Contributor does not cover registry
@@ -173,6 +177,87 @@ New-AzIotNetSDKE2ETestConfig -TestEnvInfo $Mqttv5 -Target bash -OutFile e2e-mqtt
 
 `-DpsSymmKeyGroupEnrollmentDevices` links the group to the ADR certificate
 policy, so its devices can register with a certificate signing request.
+
+## Keyless DPS
+
+`-DisableDpsLocalAuth` on `New-AzIotTestEnvironment`,
+`New-AzIotMqttv5TestEnvironment` and `New-AzIotE2ETestEnvironmentAndConfig` (MQTT v3)
+creates the Device Provisioning Service with local (shared access policy)
+authentication disabled: its service API (enrollments, enrollment groups,
+registration states) then accepts only Microsoft Entra ID. It is off by
+default, and independent of `-DisableLocalAuth`, which disables the hub's keys
+only; pass both for an environment without any service key.
+
+```powershell
+Import-Module ./scripts/AzIotSdkTest
+az login   # or an AzureCLI@2 step with a workload identity service connection
+
+$TestEnvInfo = New-AzIotTestEnvironment -DisableDpsLocalAuth -DisableLocalAuth `
+    -DpsSymmKeyIndividualEnrollments 1 -DpsX509IndividualEnrollments 1 `
+    -DpsSymmKeyGroupEnrollmentDevices 1 -DpsX509GroupEnrollmentDevices 1 `
+    -IotHubX509ThumbprintDevices 1 `
+    -DataPlaneServicePrincipalIds <pipeline-identity-object-id>
+$TestEnvInfo.Dps.LocalAuthDisabled   # True; $TestEnvInfo.Dps.ConnectionString is empty
+New-AzIotNetSDKE2ETestConfig -TestEnvInfo $TestEnvInfo -Target bash -OutFile e2e.sh
+
+# MQTT v5 hub:
+$Mqttv5 = New-AzIotMqttv5TestEnvironment -DisableDpsLocalAuth -DisableLocalAuth -DpsSymmKeyGroupEnrollmentDevices 1
+```
+
+What it does:
+
+* The DPS is created through ARM with `properties.disableLocalAuth = true`, at
+  api-version `2026-11-01` (`DPS_LOCAL_AUTH_API_VERSION` overrides it; older
+  versions do not know the property). ARM is checked to serve that version
+  before the resource group is created, and the DPS is read back after its
+  last write: the run fails if local authentication is still enabled.
+* The DPS gets a system-assigned identity and links to the hub with it (IoT
+  Hub Data Contributor on the hub), as it does for a hub without local
+  authentication. `az iot dps linked-hub create` is not used: it writes the
+  DPS back at an api-version without `disableLocalAuth`.
+* The signed-in principal, and each `-DataPlaneServicePrincipalIds`, is granted
+  **Device Provisioning Service Data Contributor** on the DPS. The run waits
+  until the DPS accepts the signed-in principal's token.
+* Enrollments are written with `az iot dps ... --auth-type login`, or over REST
+  with a token for `https://azure-devices-provisioning.net`. No DPS key is read.
+* Functions given an existing DPS (`Add-AzIotSharedEnrollmentGroups`,
+  `Remove-AzIotStaleTestDevices`, `Get-AzIotTestEnvironment`) read
+  `properties.disableLocalAuth` from ARM and use Microsoft Entra ID when it is
+  true. If ARM cannot be read at `DPS_LOCAL_AUTH_API_VERSION` they warn and use
+  the DPS key, as before.
+
+Roles:
+
+* The caller (a person, or the pipeline's service connection) needs to create
+  the resources and to assign roles on them: e.g. Owner, or Contributor plus
+  User Access Administrator or Role Based Access Control Administrator, on the
+  subscription or resource group. The module grants it Device Provisioning
+  Service Data Contributor on the DPS itself.
+* Pipeline identities that use an existing keyless DPS (enrollment writes,
+  registration cleanup) need Device Provisioning Service Data Contributor on
+  it, which `-DataPlaneServicePrincipalIds` grants.
+
+Limits:
+
+* Devices are unchanged: symmetric-key and X.509 attestation keep their
+  enrollment keys and certificates, and those are still written to the test
+  configuration. Only the service side of the DPS goes keyless.
+* The test configurations carry the DPS service host name instead of its
+  connection string, so tests that manage enrollments must authenticate with
+  Microsoft Entra ID:
+
+  | Renderer | Keyed | Keyless |
+  | --- | --- | --- |
+  | `New-AzIotCSDKE2ETestConfig` | `IOT_DPS_CONNECTION_STRING` | `IOT_DPS_SERVICE_HOSTNAME` |
+  | `New-AzIotNetSDKE2ETestConfig` | `IOT_DPS_CONNECTION_STRING[_MQTTV5]` | `IOT_DPS_SERVICE_HOSTNAME[_MQTTV5]` |
+  | `New-AzIotPythonSDKE2ETestConfig` | `PROVISIONING_SERVICE_CONNECTION_STRING` | `PROVISIONING_SERVICE_HOSTNAME` |
+
+  Every other variable, and the whole keyed output, is unchanged.
+* Pipelines in this repository keep a keyed DPS; none passes
+  `-DisableDpsLocalAuth` by default. `vsts/validate-keyless-dps.yaml`, run on
+  demand, creates a keyless DPS, checks that shared access keys are refused,
+  and registers symmetric-key and X.509 devices (individual and group) on it;
+  it also creates a keyless MQTT v5 environment unless `includeMqttv5` is false.
 
 ## ARM requests
 

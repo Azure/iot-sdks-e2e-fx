@@ -47,7 +47,9 @@ function Remove-AzIotStaleTestDevices {
     Contributor, on the hub; Microsoft.DeviceRegistry/namespaces/read and
     namespaces/registryDevices/read and /delete on the ADR namespaces, e.g. Azure Device Registry
     Administrator, not Azure Device Registry Contributor), so it works with local authentication
-    disabled. The DPS is called with its 'provisioningserviceowner' key.
+    disabled. The DPS is called with its 'provisioningserviceowner' key, or, when its local
+    authentication is disabled, with Microsoft Entra ID (Device Provisioning Service Data
+    Contributor on the DPS).
 
     .PARAMETER ResourceGroup
     Resource group of the hub and the DPS.
@@ -484,10 +486,16 @@ function Remove-DpsDeviceRegistrations {
         [object[]]$Devices
     )
 
-    $ConnectionString = Get-DpsServiceConnectionString -ResourceGroup $ResourceGroup -DpsName $DpsName
-    $DpsHostName = Get-ConnectionStringHostName -ConnectionString $ConnectionString
-    # Not a closure: that would leave the module scope, where New-DpsServiceSasToken is.
-    $Authorization = { New-DpsServiceSasToken -ConnectionString $ConnectionString }
+    $Endpoint = Get-DpsServiceEndpoint -ResourceGroup $ResourceGroup -DpsName $DpsName
+    $DpsHostName = $Endpoint.HostName
+    # Not closures: those would leave the module scope, where the token functions are.
+    if ($Endpoint.LocalAuthDisabled) {
+        $Authorization = { Get-EntraAccessToken -Resource $script:DpsEntraResource }
+    } else {
+        $ConnectionString = Get-DpsServiceConnectionString -ResourceGroup $ResourceGroup -DpsName $DpsName
+        $DpsHostName = Get-ConnectionStringHostName -ConnectionString $ConnectionString
+        $Authorization = { New-DpsServiceSasToken -ConnectionString $ConnectionString }
+    }
 
     $Deleted = 0
     foreach ($Device in $Devices) {

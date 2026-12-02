@@ -1,0 +1,172 @@
+name: $(BuildID)_validate_keyless_dps
+
+# Manual validation of AzIotSdkTest -DisableDpsLocalAuth against real Azure resources: creates a
+# Device Provisioning Service with local authentication disabled, checks that it is, and registers
+# symmetric-key and X.509 devices against it. The resource group is deleted at the end.
+trigger: none
+pr: none
+
+parameters:
+- name: azureLocation
+  type: string
+  default: 'eastus2euap'
+# Also creates a keyless MQTT v5 environment (IoT Hub, ADR namespace and DPS) and checks its DPS,
+# which covers the ADR link writes on a DPS without local authentication.
+- name: includeMqttv5
+  type: boolean
+  default: true
+
+variables:
+  Horton.FrameworkRoot: $(Build.SourcesDirectory)
+
+jobs:
+- job: keyless_dps_mqttv3
+  displayName: Keyless DPS (MQTT v3)
+  pool:
+    vmImage: 'ubuntu-24.04'
+  timeoutInMinutes: 90
+  steps:
+  - checkout: self
+
+  - task: AzureCLI@2
+    displayName: Create keyless DPS and register devices
+    inputs:
+      azureSubscription: 'iot hub sdk service connection'
+      scriptType: 'pscore'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        $ErrorActionPreference = 'Stop'
+        Import-Module "$(Horton.FrameworkRoot)/scripts/AzIotSdkTest/AzIotSdkTest.psd1" -Force
+
+        $ResourceGroup = New-AzureResourceGroupName
+        Write-Host "##vso[task.setvariable variable=KeylessDpsResourceGroup]$ResourceGroup"
+
+        $TestEnvInfo = New-AzIotTestEnvironment -AzureLocation '${{ parameters.azureLocation }}' -ResourceGroup $ResourceGroup `
+            -DisableDpsLocalAuth `
+            -DpsSymmKeyIndividualEnrollments 1 -DpsX509IndividualEnrollments 1 `
+            -DpsSymmKeyGroupEnrollmentDevices 1 -DpsX509GroupEnrollmentDevices 1
+
+        $Dps = $TestEnvInfo.Dps
+        if (-not $Dps.LocalAuthDisabled -or -not [string]::IsNullOrEmpty($Dps.ConnectionString)) {
+            throw "The environment reports a DPS with local authentication enabled or a DPS connection string."
+        }
+
+        # Same ARM host and api-version as the module created the DPS with: canary locations use
+        # their regional host, which needs the token audience stated.
+        $Location = '${{ parameters.azureLocation }}'
+        $ArmHost = if ($Location -like '*euap') { "https://$Location.management.azure.com" } else { 'https://management.azure.com' }
+        $ApiVersion = if ($env:DPS_LOCAL_AUTH_API_VERSION) { $env:DPS_LOCAL_AUTH_API_VERSION } else { '2026-11-01' }
+        $DpsId = az iot dps show --name $Dps.GetName() --resource-group $ResourceGroup --query id -o tsv --only-show-errors
+        $DisableLocalAuth = az rest --method GET --url "$ArmHost$($DpsId)?api-version=$ApiVersion" --resource 'https://management.azure.com/' `
+            --query properties.disableLocalAuth -o tsv --only-show-errors
+        Write-Host "DPS $($Dps.GetName()) properties.disableLocalAuth = $DisableLocalAuth"
+        if ($DisableLocalAuth -ne 'true') { throw "DPS $($Dps.GetName()) does not have disableLocalAuth=true." }
+
+        # Shared access keys must be refused by the DPS service API.
+        az iot dps enrollment-group list --dps-name $Dps.GetName() --resource-group $ResourceGroup --auth-type key --only-show-errors 2>&1 | Out-Host
+        if ($LASTEXITCODE -eq 0) { throw "The DPS service API accepted shared access key authentication." }
+        Write-Host "Shared access key authentication refused, as expected."
+
+        $CertificateDirectory = Join-Path $env:AGENT_TEMPDIRECTORY 'keyless-dps'
+        New-Item -ItemType Directory -Force -Path $CertificateDirectory | Out-Null
+
+        function Invoke-DeviceRegistration {
+            param([string]$Description, [string]$RegistrationId, [string[]]$AuthenticationArguments)
+
+            Write-Host "Registering $Description ($RegistrationId)"
+            $Output = az iot device registration create --id-scope $Dps.IdScope --registration-id $RegistrationId @AuthenticationArguments --only-show-errors
+            if ($LASTEXITCODE -ne 0) { throw "Registration of $Description ($RegistrationId) failed." }
+            $Result = $Output | ConvertFrom-Json
+            Write-Host "  status: $($Result.status), assigned hub: $($Result.registrationState.assignedHub), device: $($Result.registrationState.deviceId)"
+            if ($Result.status -ne 'assigned') { throw "Registration of $Description ($RegistrationId) returned status '$($Result.status)'." }
+        }
+
+        function Export-DeviceCertificateFiles {
+            # Certificate and Issuer are the module's X509CertificateInfo objects.
+            param([string]$RegistrationId, [object]$Certificate, [object]$Issuer)
+
+            $CertificatePath = Join-Path $CertificateDirectory "$RegistrationId.cert.pem"
+            $KeyPath = Join-Path $CertificateDirectory "$RegistrationId.key.pem"
+            $Chain = $Certificate.ToPem()
+            if ($null -ne $Issuer) { $Chain = $Chain.TrimEnd() + "`n" + $Issuer.ToPem() }
+            Set-Content -Path $CertificatePath -Value $Chain -NoNewline
+            Set-Content -Path $KeyPath -Value $Certificate.PrivateKey.ToPem() -NoNewline
+            return @('--certificate-file-path', $CertificatePath, '--key-file-path', $KeyPath)
+        }
+
+        $SymmetricKeyIndividual = $Dps.Enrollments.IndividualSymmetricKey[0]
+        Invoke-DeviceRegistration -Description 'symmetric-key individual enrollment' -RegistrationId $SymmetricKeyIndividual.Id `
+            -AuthenticationArguments @('--symmetric-key', $SymmetricKeyIndividual.PrimaryKey)
+
+        $SymmetricKeyGroupDevice = $Dps.Enrollments.GroupSymmetricKey[0].Identities[0]
+        Invoke-DeviceRegistration -Description 'symmetric-key enrollment group device' -RegistrationId $SymmetricKeyGroupDevice.Id `
+            -AuthenticationArguments @('--symmetric-key', $SymmetricKeyGroupDevice.PrimaryKey)
+
+        $X509Individual = $Dps.Enrollments.IndividualX509[0]
+        Invoke-DeviceRegistration -Description 'X.509 individual enrollment' -RegistrationId $X509Individual.Id `
+            -AuthenticationArguments (Export-DeviceCertificateFiles -RegistrationId $X509Individual.Id -Certificate $X509Individual.Certificate)
+
+        $X509Group = $Dps.Enrollments.GroupX509[0]
+        $X509GroupDevice = $X509Group.Identities[0]
+        Invoke-DeviceRegistration -Description 'X.509 enrollment group device' -RegistrationId $X509GroupDevice.Id `
+            -AuthenticationArguments (Export-DeviceCertificateFiles -RegistrationId $X509GroupDevice.Id -Certificate $X509GroupDevice.Certificate -Issuer $X509Group.Certificate)
+
+        # Registration states are readable over Microsoft Entra ID.
+        $RegistrationState = az iot dps enrollment registration show --dps-name $Dps.GetName() --resource-group $ResourceGroup `
+            --enrollment-id $SymmetricKeyIndividual.Id --auth-type login --only-show-errors | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $RegistrationState.status -ne 'assigned') { throw "Registration state of $($SymmetricKeyIndividual.Id) not readable over Microsoft Entra ID, or not assigned." }
+        Write-Host "Keyless DPS validated: created with disableLocalAuth=true, keys refused, symmetric-key and X.509 registrations assigned."
+
+  - task: AzureCLI@2
+    displayName: Delete resource group
+    condition: and(always(), ne(variables['KeylessDpsResourceGroup'], ''))
+    inputs:
+      azureSubscription: 'iot hub sdk service connection'
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        set -e
+        echo "Deleting Azure resource group: $(KeylessDpsResourceGroup)"
+        az group delete --name "$(KeylessDpsResourceGroup)" --yes --no-wait
+
+- ${{ if eq(parameters.includeMqttv5, true) }}:
+  - job: keyless_dps_mqttv5
+    displayName: Keyless DPS (MQTT v5)
+    pool:
+      vmImage: 'ubuntu-24.04'
+    timeoutInMinutes: 90
+    steps:
+    - checkout: self
+
+    - task: AzureCLI@2
+      displayName: Create keyless MQTT v5 environment
+      inputs:
+        azureSubscription: 'iot hub sdk service connection'
+        scriptType: 'pscore'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module "$(Horton.FrameworkRoot)/scripts/AzIotSdkTest/AzIotSdkTest.psd1" -Force
+
+          $ResourceGroup = New-AzureResourceGroupName
+          Write-Host "##vso[task.setvariable variable=KeylessDpsResourceGroup]$ResourceGroup"
+
+          # Creation asserts disableLocalAuth=true and creates the enrollment group over Microsoft Entra ID.
+          $Mqttv5 = New-AzIotMqttv5TestEnvironment -AzureLocation '${{ parameters.azureLocation }}' -ResourceGroup $ResourceGroup `
+              -DisableLocalAuth -DisableDpsLocalAuth -DpsSymmKeyGroupEnrollmentDevices 1
+          if (-not $Mqttv5.Dps.LocalAuthDisabled -or -not [string]::IsNullOrEmpty($Mqttv5.Dps.ConnectionString)) {
+              throw "The MQTT v5 environment reports a DPS with local authentication enabled or a DPS connection string."
+          }
+          Write-Host "Keyless MQTT v5 DPS validated: $($Mqttv5.Dps.ServiceFqdn)"
+
+    - task: AzureCLI@2
+      displayName: Delete resource group
+      condition: and(always(), ne(variables['KeylessDpsResourceGroup'], ''))
+      inputs:
+        azureSubscription: 'iot hub sdk service connection'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          set -e
+          echo "Deleting Azure resource group: $(KeylessDpsResourceGroup)"
+          az group delete --name "$(KeylessDpsResourceGroup)" --yes --no-wait
