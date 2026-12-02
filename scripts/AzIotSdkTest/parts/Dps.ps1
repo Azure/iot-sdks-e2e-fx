@@ -22,6 +22,11 @@ $script:AdrNamespaceTags = @{ useMiSdk = "true" }
 $script:AdrApiVersion = if ($env:ADR_API_VERSION) { $env:ADR_API_VERSION } else { "2026-11-01-preview" }
 $script:DpsControlPlaneApiVersion = if ($env:DPS_CONTROL_PLANE_API_VERSION) { $env:DPS_CONTROL_PLANE_API_VERSION } else { "2026-03-01-preview" }
 $script:DpsEnrollmentApiVersion = if ($env:DPS_ENROLLMENT_API_VERSION) { $env:DPS_ENROLLMENT_API_VERSION } else { "2026-11-01" }
+# A version that knows a DPS's properties.disableLocalAuth; an older one drops it when the DPS is
+# written, leaving local authentication on.
+$script:DpsLocalAuthApiVersion = if ($env:DPS_LOCAL_AUTH_API_VERSION) { $env:DPS_LOCAL_AUTH_API_VERSION } else { "2026-11-01" }
+# The audience of a Microsoft Entra token for the DPS service API.
+$script:DpsEntraResource = "https://azure-devices-provisioning.net"
 $script:IotHubApiVersion = if ($env:IOT_HUB_API_VERSION) { $env:IOT_HUB_API_VERSION } else { "2026-06-01-preview" }
 # A version that knows an MQTT v5 hub's connectionProfile and mqttV5Settings; an older one
 # drops them when the hub is written back.
@@ -32,6 +37,9 @@ $script:IotHubMqttv5ApiVersion = if ($env:IOT_HUB_MQTTV5_API_VERSION) { $env:IOT
 $script:AdrContributorRoleId = "a5c3590a-3a1a-4cd4-9648-ea0a32b15137"
 # IoT Hub Data Contributor: device registration and enrollment writes run as a managed identity.
 $script:IotHubDataContributorRoleId = "4fc6c259-987e-4a07-842e-c321cc9d413f"
+# Device Provisioning Service Data Contributor: enrollments and registration states over the DPS
+# service API, with Microsoft Entra ID.
+$script:DpsDataContributorRoleId = "dfce44e4-17b7-4bd1-a6d1-04996ec95633"
 # Contributor.
 $script:ContributorRoleId = "b24988ac-6180-42a0-ab88-20f7382dd24c"
 
@@ -675,7 +683,7 @@ function Set-DpsEnrollment {
         try {
             Set-FileContent -Path $BodyFile -Content ($Body | ConvertTo-Json -Compress -Depth 10)
             az rest --method PUT --url $Request.Url --body "@$BodyFile" --headers $Headers `
-                --skip-authorization-header --only-show-errors | ConvertFrom-Json
+                @($Request.AuthorizationArguments) --only-show-errors | ConvertFrom-Json
         }
         finally {
             Remove-Item -Path $BodyFile -ErrorAction SilentlyContinue
@@ -702,8 +710,9 @@ function Get-DpsEnrollment {
         return Invoke-WithRetry -Step "Read DPS enrollment ($EnrollmentId)" -ThrowOnFailure `
             -RetryOnPattern '403000|400004' -StopOnPattern 'Unsupported API version' `
             -MaxAttempts 8 -InitialDelaySeconds 15 -Command {
-            az rest --method GET --url $Request.Url --headers $Request.Headers `
-                --skip-authorization-header --only-show-errors | ConvertFrom-Json
+            $HeaderArguments = @(if (@($Request.Headers).Count -gt 0) { '--headers'; $Request.Headers })
+            az rest --method GET --url $Request.Url @HeaderArguments `
+                @($Request.AuthorizationArguments) --only-show-errors | ConvertFrom-Json
         }
     }
     catch {
@@ -719,7 +728,13 @@ function Get-DpsEnrollment {
 function Get-DpsEnrollmentRequest {
     <#
     .SYNOPSIS
-    URL and SAS authorization header of one enrollment on the DPS service API.
+    URL and authorization of one enrollment on the DPS service API, as 'az rest' arguments.
+
+    .DESCRIPTION
+    Headers carries a SAS made from the 'provisioningserviceowner' key, and AuthorizationArguments is
+    '--skip-authorization-header'. For a DPS with local authentication disabled no key is read:
+    Headers is empty, and AuthorizationArguments has 'az rest' send a Microsoft Entra token for the
+    DPS audience.
     #>
     param(
         [string]$ResourceGroup,
@@ -728,12 +743,149 @@ function Get-DpsEnrollmentRequest {
         [string]$EnrollmentId
     )
 
+    $Endpoint = Get-DpsServiceEndpoint -ResourceGroup $ResourceGroup -DpsName $DpsName
+    if ($Endpoint.LocalAuthDisabled) {
+        return @{
+            Url = "https://$($Endpoint.HostName)/$Collection/$([uri]::EscapeDataString($EnrollmentId))?api-version=$($script:DpsEnrollmentApiVersion)"
+            Headers = @()
+            AuthorizationArguments = @('--resource', $script:DpsEntraResource)
+        }
+    }
+
     $ConnectionString = Get-DpsServiceConnectionString -ResourceGroup $ResourceGroup -DpsName $DpsName
     $ServiceHost = Get-ConnectionStringHostName -ConnectionString $ConnectionString
     return @{
         Url = "https://$ServiceHost/$Collection/$([uri]::EscapeDataString($EnrollmentId))?api-version=$($script:DpsEnrollmentApiVersion)"
         Headers = @("Authorization=$(New-DpsServiceSasToken -ConnectionString $ConnectionString)")
+        AuthorizationArguments = @('--skip-authorization-header')
     }
+}
+
+# Service endpoints by "<resource group>/<DPS name>", lower case; see Get-DpsServiceEndpoint.
+$script:DpsServiceEndpoints = @{}
+
+function Set-DpsServiceEndpoint {
+    <#
+    .SYNOPSIS
+    Records a DPS's service host name and whether its local authentication is disabled, for
+    Get-DpsServiceEndpoint.
+    #>
+    param(
+        [string]$ResourceGroup,
+        [string]$DpsName,
+        [string]$HostName,
+        [bool]$LocalAuthDisabled
+    )
+
+    $script:DpsServiceEndpoints["$ResourceGroup/$DpsName".ToLowerInvariant()] = @{ HostName = $HostName; LocalAuthDisabled = $LocalAuthDisabled }
+}
+
+function Get-DpsServiceEndpoint {
+    <#
+    .SYNOPSIS
+    A DPS's service host name and whether its local authentication is disabled, as
+    @{ HostName; LocalAuthDisabled }.
+
+    .DESCRIPTION
+    What Set-DpsServiceEndpoint recorded (the environment creators record each DPS they create), or
+    else read from ARM, once per DPS: properties.disableLocalAuth only at DpsLocalAuthApiVersion,
+    which 'az iot dps show' does not use. If that read fails, local authentication is taken as
+    enabled, as on every DPS created without -DisableDpsLocalAuth, and the DPS key is used.
+
+    .PARAMETER Dps
+    The DPS as 'az iot dps show' returns it, if the caller has it already.
+    #>
+    param(
+        [string]$ResourceGroup,
+        [string]$DpsName,
+        [object]$Dps = $null
+    )
+
+    $Key = "$ResourceGroup/$DpsName".ToLowerInvariant()
+    if ($script:DpsServiceEndpoints.ContainsKey($Key)) {
+        return $script:DpsServiceEndpoints[$Key]
+    }
+
+    if ($null -eq $Dps) {
+        $Dps = az iot dps show --name $DpsName --resource-group $ResourceGroup --only-show-errors | ConvertFrom-Json
+        Stop-OnError -Step "Get Device Provisioning Service ($DpsName)"
+    }
+    $DpsResource = Invoke-AzRest -AllowFailure -Url "$(Get-DpsArmHost -Location $Dps.location)$($Dps.id)?api-version=$($script:DpsLocalAuthApiVersion)"
+    if ($null -eq $DpsResource) {
+        Write-Warning "Could not read properties.disableLocalAuth of DPS $DpsName at api-version $($script:DpsLocalAuthApiVersion); using its shared access key."
+    }
+    Set-DpsServiceEndpoint -ResourceGroup $ResourceGroup -DpsName $DpsName -HostName $Dps.properties.serviceOperationsHostName `
+        -LocalAuthDisabled ($null -ne $DpsResource -and $DpsResource.properties.disableLocalAuth -eq $true)
+    return $script:DpsServiceEndpoints[$Key]
+}
+
+function Get-DpsServiceAuthArguments {
+    <#
+    .SYNOPSIS
+    '--auth-type login' for 'az iot dps' service commands on a DPS with local authentication
+    disabled; nothing otherwise, so that the CLI keeps using the DPS key.
+    #>
+    param(
+        [string]$ResourceGroup,
+        [string]$DpsName
+    )
+
+    if ((Get-DpsServiceEndpoint -ResourceGroup $ResourceGroup -DpsName $DpsName).LocalAuthDisabled) {
+        return @('--auth-type', 'login')
+    }
+    return @()
+}
+
+function Assert-DpsLocalAuthDisabled {
+    <#
+    .SYNOPSIS
+    Throws unless ARM reports properties.disableLocalAuth true on a DPS.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$DpsId,
+        [Parameter(Mandatory = $true)][string]$DpsName,
+        [Parameter(Mandatory = $true)][string]$Location
+    )
+
+    $Dps = Invoke-AzRest -Url "$(Get-DpsArmHost -Location $Location)$($DpsId)?api-version=$($script:DpsLocalAuthApiVersion)"
+    if ($Dps.properties.disableLocalAuth -ne $true) {
+        throw "Device Provisioning Service $DpsName has local authentication enabled (properties.disableLocalAuth is '$($Dps.properties.disableLocalAuth)' at api-version $($script:DpsLocalAuthApiVersion))."
+    }
+    Write-Host "Device Provisioning Service $DpsName has local authentication disabled."
+}
+
+function Grant-DpsDataContributor {
+    <#
+    .SYNOPSIS
+    Grants Device Provisioning Service Data Contributor on a DPS to the signed-in principal and to
+    other service principals, and waits until the signed-in principal's grant works.
+
+    .DESCRIPTION
+    For a DPS with local authentication disabled, whose service API accepts only Microsoft Entra ID.
+    The wait lists enrollment groups with '--auth-type login' until the DPS stops refusing it.
+    #>
+    param(
+        [object]$AzureAccount,
+        [Parameter(Mandatory = $true)][string]$DpsId,
+        [Parameter(Mandatory = $true)][string]$DpsName,
+        [Parameter(Mandatory = $true)][string]$ResourceGroup,
+        [string[]]$ServicePrincipalIds = @()
+    )
+
+    $Principal = Get-AzSignedInPrincipal -AzureAccount $AzureAccount
+    Write-Host "Granting Device Provisioning Service Data Contributor on $DpsName to the signed-in $($Principal.Type) ($($Principal.Id))"
+    Add-AzRoleAssignmentIfMissing -PrincipalId $Principal.Id -PrincipalType $Principal.Type -RoleDefinitionId $script:DpsDataContributorRoleId -Scope $DpsId | Out-Null
+    foreach ($ServicePrincipalId in @($ServicePrincipalIds | ?{ $_ -and $_ -ne $Principal.Id } | Select-Object -Unique)) {
+        Write-Host "Granting Device Provisioning Service Data Contributor on $DpsName to service principal $ServicePrincipalId"
+        Add-AzRoleAssignmentIfMissing -PrincipalId $ServicePrincipalId -PrincipalType ServicePrincipal -RoleDefinitionId $script:DpsDataContributorRoleId -Scope $DpsId | Out-Null
+    }
+    Wait-AzRoleAssignment -PrincipalId $Principal.Id -Scope $DpsId -RoleDefinitionIds @($script:DpsDataContributorRoleId)
+
+    # Listed in ARM is not yet honoured by the DPS service API.
+    Invoke-WithRetry -Step "Wait for Device Provisioning Service Data Contributor on $DpsName" `
+        -RetryOnPattern "$($script:DataPlaneAccessDeniedPattern)|\b40[13]\d{3}\b" -MaxAttempts 8 -InitialDelaySeconds 20 -Command {
+        az iot dps enrollment-group list --dps-name $DpsName --resource-group $ResourceGroup --auth-type login --top 1 --only-show-errors | Out-Null
+    } | Out-Null
 }
 
 function Get-DpsServiceConnectionString {
@@ -798,7 +950,8 @@ function Add-DpsSymmetricKeyIndividualEnrollment {
     Write-Host "Creating Azure DPS symmetric-key individual enrollment ($EnrollmentId)."
 
     if ($null -eq $AdrPolicy -or -not $AdrPolicy.IsComplete()) {
-        $EnrollmentInfo = az iot dps enrollment create --dps-name $DpsName --resource-group $ResourceGroup --at symmetricKey --enrollment-id $EnrollmentId | ConvertFrom-Json
+        $DpsAuthArguments = Get-DpsServiceAuthArguments -ResourceGroup $ResourceGroup -DpsName $DpsName
+        $EnrollmentInfo = az iot dps enrollment create --dps-name $DpsName --resource-group $ResourceGroup --at symmetricKey --enrollment-id $EnrollmentId @DpsAuthArguments | ConvertFrom-Json
         Stop-OnError -Step "Create an Azure DPS symmetric-key individual enrollment ($EnrollmentId)"
     } else {
         $Body = Add-AdrPolicyReference -AdrPolicy $AdrPolicy -Body @{
@@ -832,11 +985,12 @@ function Add-DpsX509IndividualEnrollment {
     $DpsDeviceCertificate = New-Certificate -Subject "CN=$EnrollmentId" -Key $DpsDevicePrivateKey -IssuerCert $null -IssuerKey $null -IsCA $false -Days $CertificateExpiration.TotalDays
 
     if ($null -eq $AdrPolicy -or -not $AdrPolicy.IsComplete()) {
+        $DpsAuthArguments = Get-DpsServiceAuthArguments -ResourceGroup $ResourceGroup -DpsName $DpsName
         # az iot dps validates certificate files by name: only .pem and .cer are accepted.
         $DpsDeviceCertificatePath = New-TempFile -Extension "pem"
         try {
             Export-X509CertificateToPemFile -Cert $DpsDeviceCertificate -Path $DpsDeviceCertificatePath
-            az iot dps enrollment create --dps-name $DpsName --resource-group $ResourceGroup --at x509 --enrollment-id $EnrollmentId --cp $DpsDeviceCertificatePath | Out-Null
+            az iot dps enrollment create --dps-name $DpsName --resource-group $ResourceGroup --at x509 --enrollment-id $EnrollmentId --cp $DpsDeviceCertificatePath @DpsAuthArguments | Out-Null
             Stop-OnError -Step "Create an Azure DPS x509 individual enrollment ($EnrollmentId)"
         }
         finally {
@@ -874,7 +1028,8 @@ function Add-DpsSymmetricKeyEnrollmentGroup {
     Write-Host "Creating Azure DPS symmetric-key enrollment group ($EnrollmentId)."
 
     if ($null -eq $AdrPolicy -or -not $AdrPolicy.IsComplete()) {
-        $EnrollmentInfo = az iot dps enrollment-group create --dps-name $DpsName --resource-group $ResourceGroup --enrollment-id $EnrollmentId | ConvertFrom-Json
+        $DpsAuthArguments = Get-DpsServiceAuthArguments -ResourceGroup $ResourceGroup -DpsName $DpsName
+        $EnrollmentInfo = az iot dps enrollment-group create --dps-name $DpsName --resource-group $ResourceGroup --enrollment-id $EnrollmentId @DpsAuthArguments | ConvertFrom-Json
         Stop-OnError -Step "Create an Azure DPS symmetric-key enrollment group ($EnrollmentId)"
     } else {
         $Body = Add-AdrPolicyReference -AdrPolicy $AdrPolicy -Body @{
@@ -912,11 +1067,12 @@ function Add-DpsX509EnrollmentGroup {
     $ICA = Add-DpsCertificate -ResourceGroup $ResourceGroup -DpsName $DpsName -Subject $EnrollmentId -IssuerCert $IssuerCertificate -IssuerKey $IssuerPrivateKey -Expiration $CertificateExpiration
 
     if ($null -eq $AdrPolicy -or -not $AdrPolicy.IsComplete()) {
+        $DpsAuthArguments = Get-DpsServiceAuthArguments -ResourceGroup $ResourceGroup -DpsName $DpsName
         # az iot dps validates certificate files by name: only .pem and .cer are accepted.
         $ICACertificatePath = New-TempFile -Extension "pem"
         try {
             $ICA.ExportToPemFile($ICACertificatePath)
-            az iot dps enrollment-group create --dps-name $DpsName --resource-group $ResourceGroup --enrollment-id $EnrollmentId --ap static --cp $ICACertificatePath --provisioning-status enabled --iot-hubs $IotHubFqdn | Out-Null
+            az iot dps enrollment-group create --dps-name $DpsName --resource-group $ResourceGroup --enrollment-id $EnrollmentId --ap static --cp $ICACertificatePath --provisioning-status enabled --iot-hubs $IotHubFqdn @DpsAuthArguments | Out-Null
             Stop-OnError -Step "Create an Azure DPS x509 enrollment group ($EnrollmentId)"
         }
         finally {

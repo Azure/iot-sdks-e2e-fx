@@ -87,6 +87,8 @@ function global:az {
             return (ConvertTo-Json @{ accessToken = $Token; expiresOn = [DateTimeOffset]::UtcNow.AddSeconds($global:Stub.TokenLifetimeSeconds).ToUnixTimeSeconds() })
         }
         '^iot dps connection-string show' { return 'HostName=stubdps.azure-devices-provisioning.net;SharedAccessKeyName=provisioningserviceowner;SharedAccessKey=RkFLRQ==' }
+        '^iot dps show --name stubdps --resource-group StubRg' { return '{"id":"/subscriptions/sub-1/resourceGroups/StubRg/providers/Microsoft.Devices/provisioningServices/stubdps","location":"westus2","properties":{"serviceOperationsHostName":"stubdps.azure-devices-provisioning.net"}}' }
+        '^rest --method GET --url https://management\.azure\.com/\S+/provisioningServices/stubdps\?' { return '{"properties":{}}' }
     }
     Write-Error -ErrorAction Continue "unexpected az call: $Joined"
     $global:LASTEXITCODE = 1

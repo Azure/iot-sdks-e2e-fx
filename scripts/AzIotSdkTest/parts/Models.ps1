@@ -414,6 +414,9 @@ class DpsInfo {
     [string]$DeviceFqdn = $null
     [string]$ServiceFqdn = $null
     [string]$ConnectionString = $null
+    # Created with -DisableDpsLocalAuth: the service API takes Microsoft Entra ID only, and
+    # ConnectionString is empty.
+    [bool]$LocalAuthDisabled = $false
     [string]$IdScope = $null
     [X509CertificateInfo[]]$RootCaCertificates = @()
     [DpsEnrollmentsSet]$Enrollments = [DpsEnrollmentsSet]::new()
@@ -477,6 +480,7 @@ class DpsInfo {
             $CertificateExpiration = $DefaultCertificateExpiration
         }
 
+        Set-DpsServiceEndpoint -ResourceGroup $this.ResourceGroup -DpsName $this.GetName() -HostName $this.ServiceFqdn -LocalAuthDisabled $this.LocalAuthDisabled
         $GroupX509Enrollment = Add-DpsX509EnrollmentGroup -ResourceGroup $this.ResourceGroup -DpsName $this.GetName() -EnrollmentId $EnrollmentId -IssuerCertificate $IssuerCertificate -IssuerPrivateKey $IssuerPrivateKey -IotHubFqdn $IotHubFqdn -AdrPolicy $AdrPolicyReference -CertificateExpiration $CertificateExpiration
         $this.Enrollments.GroupX509 += [DpsX509EnrollmentGroupInfo]::new($GroupX509Enrollment.Id, $GroupX509Enrollment.PrimaryCertificate)
         return $GroupX509Enrollment
@@ -488,6 +492,7 @@ class DpsInfo {
             DeviceFqdn = $this.DeviceFqdn
             ServiceFqdn = $this.ServiceFqdn
             ConnectionString = $this.ConnectionString
+            LocalAuthDisabled = $this.LocalAuthDisabled
             IdScope = $this.IdScope
             RootCaCertificates = Convert-CollectionToHashtable -Collection $this.RootCaCertificates
             Enrollments =  ConvertTo-Hashtable -Object $this.Enrollments
@@ -502,6 +507,7 @@ class DpsInfo {
         $DpsInfo.DeviceFqdn = $Hashtable.DeviceFqdn
         $DpsInfo.ServiceFqdn = $Hashtable.ServiceFqdn
         $DpsInfo.ConnectionString = $Hashtable.ConnectionString
+        $DpsInfo.LocalAuthDisabled = [bool]$Hashtable.LocalAuthDisabled
         $DpsInfo.IdScope = $Hashtable.IdScope
         if ($null -ne $Hashtable.RootCaCertificates) { $DpsInfo.RootCaCertificates = @($Hashtable.RootCaCertificates | ?{ $null -ne $_ } | %{ [X509CertificateInfo]::FromHashtable($_) }) }
         $DpsInfo.Enrollments = [DpsEnrollmentsSet]::FromHashtable($Hashtable.Enrollments)

@@ -90,7 +90,7 @@ function New-AzIotCSDKE2ETestConfig {
             "`$env:IOTHUB_PARTITION_COUNT = $EventHubPartitionCount"
             $TelemetryEventHubValues.Keys | %{ "`$env:$_ = `"$($TelemetryEventHubValues[$_])`"" }
             "`$env:IOT_DPS_GLOBAL_ENDPOINT = `"$($TestEnvInfo.Dps.DeviceFqdn)`""
-            "`$env:IOT_DPS_CONNECTION_STRING = `"$($TestEnvInfo.Dps.ConnectionString)`""
+            $(if ($TestEnvInfo.Dps.LocalAuthDisabled) { "`$env:IOT_DPS_SERVICE_HOSTNAME = `"$($TestEnvInfo.Dps.ServiceFqdn)`"" } else { "`$env:IOT_DPS_CONNECTION_STRING = `"$($TestEnvInfo.Dps.ConnectionString)`"" })
             "`$env:IOT_DPS_ID_SCOPE = `"$($TestEnvInfo.Dps.IdScope)`""
             "`$env:IOTHUB_DEVICE_CONN_STRING_INVALIDCERT = `"HostName=invalidcertiothub1.westus.cloudapp.azure.com;DeviceId=DoNotDelete1;SharedAccessKey=zWmeTGWmjcgDG1dpuSCVjc5ZY4TqVnKso5+g1wt/K3E=`""
             "`$env:IOTHUB_CONN_STRING_INVALIDCERT = `"HostName=invalidcertiothub1.westus.cloudapp.azure.com;SharedAccessKeyName=iothubowner;SharedAccessKey=Fk1H0asPeeAwlRkUMTybJasksTYTd13cgI7SsteB05U=`""
@@ -122,7 +122,7 @@ function New-AzIotCSDKE2ETestConfig {
             "export IOTHUB_PARTITION_COUNT=$EventHubPartitionCount"
             $TelemetryEventHubValues.Keys | %{ "export $_=`"$($TelemetryEventHubValues[$_])`"" }
             "export IOT_DPS_GLOBAL_ENDPOINT=`"$($TestEnvInfo.Dps.DeviceFqdn)`""
-            "export IOT_DPS_CONNECTION_STRING=`"$($TestEnvInfo.Dps.ConnectionString)`""
+            $(if ($TestEnvInfo.Dps.LocalAuthDisabled) { "export IOT_DPS_SERVICE_HOSTNAME=`"$($TestEnvInfo.Dps.ServiceFqdn)`"" } else { "export IOT_DPS_CONNECTION_STRING=`"$($TestEnvInfo.Dps.ConnectionString)`"" })
             "export IOT_DPS_ID_SCOPE=`"$($TestEnvInfo.Dps.IdScope)`""
             "export IOTHUB_DEVICE_CONN_STRING_INVALIDCERT=`"HostName=invalidcertiothub1.westus.cloudapp.azure.com;DeviceId=DoNotDelete1;SharedAccessKey=zWmeTGWmjcgDG1dpuSCVjc5ZY4TqVnKso5+g1wt/K3E=`""
             "export IOTHUB_CONN_STRING_INVALIDCERT=`"HostName=invalidcertiothub1.westus.cloudapp.azure.com;SharedAccessKeyName=iothubowner;SharedAccessKey=Fk1H0asPeeAwlRkUMTybJasksTYTd13cgI7SsteB05U=`""
@@ -193,6 +193,8 @@ function New-AzIotNetSDKE2ETestConfig {
       ADR_CERT_MGMT_NAMESPACE_NAME, ADR_CERT_MGMT_CERTIFICATE_AUTHORITY_NAME, ADR_CERT_MGMT_POLICY_NAME
                                           with certificate management.
       AZURE_RESOURCE_GROUP
+    For a DPS with local authentication disabled (-DisableDpsLocalAuth), both layouts write
+    IOT_DPS_SERVICE_HOSTNAME, the DPS service host name, in place of IOT_DPS_CONNECTION_STRING.
     For an MQTT v5 hub every name ends in _MQTTV5 (e.g. IOT_DPS_GROUP_X509_KEY_0_MQTTV5), so that its
     configuration can be loaded next to an MQTT v3 one: render each environment to its own file.
 
@@ -267,6 +269,12 @@ function Get-NetSdkKeyedE2ETestConfigValues {
         ADR_CERT_MGMT_CERTIFICATE_AUTHORITY_NAME = $TestEnvInfo.AdrPolicy.CertificateAuthorityName
         ADR_CERT_MGMT_POLICY_NAME = $TestEnvInfo.AdrPolicy.CertificatePolicyName
     }
+    if ($TestEnvInfo.Dps.LocalAuthDisabled) {
+        # In the connection string's place.
+        $Index = @($Values.Keys).IndexOf('IOT_DPS_CONNECTION_STRING')
+        $Values.RemoveAt($Index)
+        $Values.Insert($Index, 'IOT_DPS_SERVICE_HOSTNAME', $TestEnvInfo.Dps.ServiceFqdn)
+    }
     $SymmetricKeyGroup = @($TestEnvInfo.Dps.Enrollments.GroupSymmetricKey)[0]
     if ($null -ne $SymmetricKeyGroup) {
         if ($SymmetricKeyGroup.Id) { $Values['IOT_DPS_SYMM_KEY_GROUP_ENROLLMENT_ID'] = $SymmetricKeyGroup.Id }
@@ -300,7 +308,11 @@ function Get-NetSdkE2ETestConfigValues {
         $Values['IOTHUB_CONNECTION_STRING'] = $IotHub.ConnectionString
     }
     $Values['IOT_DPS_GLOBAL_ENDPOINT'] = $Dps.DeviceFqdn
-    $Values['IOT_DPS_CONNECTION_STRING'] = $Dps.ConnectionString
+    if ($Dps.LocalAuthDisabled) {
+        $Values['IOT_DPS_SERVICE_HOSTNAME'] = $Dps.ServiceFqdn
+    } else {
+        $Values['IOT_DPS_CONNECTION_STRING'] = $Dps.ConnectionString
+    }
     $Values['IOT_DPS_ID_SCOPE'] = $Dps.IdScope
 
     $SymmetricKeyGroup = @($Dps.Enrollments.GroupSymmetricKey)[0]
@@ -419,7 +431,7 @@ function New-AzIotPythonSDKE2ETestConfig {
             "`$env:PROVISIONING_IDSCOPE = `"$($TestEnvInfo.Dps.IdScope)`""
             "`$env:PROVISIONING_DEVICE_ENDPOINT = `"$($TestEnvInfo.Dps.DeviceFqdn)`""
             "`$env:PROVISIONING_HOST = `"$($TestEnvInfo.Dps.IdScope)`""
-            "`$env:PROVISIONING_SERVICE_CONNECTION_STRING = `"$($TestEnvInfo.Dps.ConnectionString)`""
+            $(if ($TestEnvInfo.Dps.LocalAuthDisabled) { "`$env:PROVISIONING_SERVICE_HOSTNAME = `"$($TestEnvInfo.Dps.ServiceFqdn)`"" } else { "`$env:PROVISIONING_SERVICE_CONNECTION_STRING = `"$($TestEnvInfo.Dps.ConnectionString)`"" })
 
             "`$env:PROVISIONING_ROOT_CERT = `"$DpsRootCACertificateBase64`""
             "`$env:PROVISIONING_ROOT_CERT_KEY = `"$DpsRootCAPrivateKeyBase64`""
@@ -449,7 +461,7 @@ function New-AzIotPythonSDKE2ETestConfig {
             "export PROVISIONING_IDSCOPE=`"$($TestEnvInfo.Dps.IdScope)`""
             "export PROVISIONING_DEVICE_ENDPOINT=`"$($TestEnvInfo.Dps.DeviceFqdn)`""
             "export PROVISIONING_HOST=`"$($TestEnvInfo.Dps.IdScope)`""
-            "export PROVISIONING_SERVICE_CONNECTION_STRING=`"$($TestEnvInfo.Dps.ConnectionString)`""
+            $(if ($TestEnvInfo.Dps.LocalAuthDisabled) { "export PROVISIONING_SERVICE_HOSTNAME=`"$($TestEnvInfo.Dps.ServiceFqdn)`"" } else { "export PROVISIONING_SERVICE_CONNECTION_STRING=`"$($TestEnvInfo.Dps.ConnectionString)`"" })
 
             "export PROVISIONING_ROOT_CERT=`"$DpsRootCACertificateBase64`""
             "export PROVISIONING_ROOT_CERT_KEY=`"$DpsRootCAPrivateKeyBase64`""
