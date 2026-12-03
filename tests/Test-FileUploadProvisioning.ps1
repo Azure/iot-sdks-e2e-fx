@@ -203,7 +203,16 @@ if ($RunScenario) {
                 }
                 return ''
             }
-            '^storage account show-connection-string' { return $global:FakeStorageConnectionString }
+            '^storage (container create|account show-connection-string)' {
+                if ($global:StubState.StorageKeyReadsThrottled -contains $Joined.Split(' ')[1]) {
+                    $global:StubState.StorageKeyReadsThrottled = @($global:StubState.StorageKeyReadsThrottled | ?{ $_ -ne $Joined.Split(' ')[1] })
+                    Write-Error -ErrorAction Continue "ERROR: Operation returned an invalid status 'Too Many Requests'"
+                    $global:LASTEXITCODE = 1
+                    return ''
+                }
+                if ($Joined -match '^storage account') { return $global:FakeStorageConnectionString }
+                return ''
+            }
             default { return '' }
         }
     }
@@ -251,6 +260,8 @@ if ($RunScenario) {
         'no-cert-mgmt-hub-update-internal-error' { @(@{ Message = 'ERROR: (IotHubUpdateFailed) An internal error occurred while updating IotHub'; Thrown = $true }) }
     })
     $global:StubState.StorageCreateFailures = if ($RunScenario -eq 'no-cert-mgmt-storage-operation-in-progress') { 1 } else { 0 }
+    # 'container' and/or 'account' (show-connection-string) are throttled once.
+    $global:StubState.StorageKeyReadsThrottled = if ($RunScenario -eq 'no-cert-mgmt-storage-key-reads-throttled') { @('container', 'account') } else { @() }
     # Queued failures of 'az iot <hub|dps> create': Code is the IoT error code, Leaves the state of the
     # resource the failed create leaves behind (nothing when unset).
     $global:StubState.Leftovers = @{ hub = @{}; dps = @{} }
@@ -464,16 +475,19 @@ try {
     Assert ($Config -match '(?m)^\$env:IOTHUB_EVENTHUB_READABLE_AFTER_UNIX_SECONDS = "1"' -and $Config -match '(?m)^\$env:IOT_DPS_SYMM_KEY_GROUP_ENROLLMENT_ID = ') "ado-template: the PowerShell test configuration lacks the Event Hub or symmetric key group values."
     Assert-FileUploadState $Run
 
-    # A throttled (429) or internal-error file upload update, and a storage account create that finds
-    # the account busy, are retried.
+    # A throttled (429) or internal-error file upload update, a storage account create that finds
+    # the account busy, and throttled storage key reads are retried.
     foreach ($Case in @(
-        @{ Name = 'no-cert-mgmt-hub-update-throttled'; Call = '^iot hub update .*--fc ' },
-        @{ Name = 'no-cert-mgmt-hub-update-internal-error'; Call = '^iot hub update .*--fc ' },
-        @{ Name = 'no-cert-mgmt-storage-operation-in-progress'; Call = '^storage account create ' }
+        @{ Name = 'no-cert-mgmt-hub-update-throttled'; Calls = @('^iot hub update .*--fc ') },
+        @{ Name = 'no-cert-mgmt-hub-update-internal-error'; Calls = @('^iot hub update .*--fc ') },
+        @{ Name = 'no-cert-mgmt-storage-operation-in-progress'; Calls = @('^storage account create ') },
+        @{ Name = 'no-cert-mgmt-storage-key-reads-throttled'; Calls = @('^storage container create ', '^storage account show-connection-string ') }
     )) {
         $Run = Invoke-Scenario $Case.Name
-        $Attempts = @($Run.Calls | ?{ ($_.argv -join ' ') -match $Case.Call }).Count
-        Assert ($Run.ExitCode -eq 0 -and $Attempts -eq 2) "$($Case.Name): expected success after 2 attempts (exit $($Run.ExitCode), $Attempts attempts)."
+        foreach ($Call in $Case.Calls) {
+            $Attempts = @($Run.Calls | ?{ ($_.argv -join ' ') -match $Call }).Count
+            Assert ($Run.ExitCode -eq 0 -and $Attempts -eq 2) "$($Case.Name): expected '$Call' to succeed after 2 attempts (exit $($Run.ExitCode), $Attempts attempts)."
+        }
         Assert-FileUploadState $Run
     }
 
