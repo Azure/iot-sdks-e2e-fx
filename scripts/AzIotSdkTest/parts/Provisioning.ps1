@@ -814,13 +814,16 @@ function New-FileUploadStorage {
         az storage account create --name "$StorageAccountName" --resource-group "$ResourceGroup" --location "$Location" --sku Standard_LRS --kind StorageV2 --allow-blob-public-access false --only-show-errors | Out-Null
     } | Out-Null
 
+    # Both calls read the account key through ARM (listKeys), which can be throttled (429).
     Write-Host "Creating Azure Storage container ($ContainerName on $StorageAccountName)"
-    az storage container create --name $ContainerName --account-name "$StorageAccountName" --only-show-errors | Out-Null
-    Stop-OnError -Step "Creating Azure Storage container"
+    Invoke-WithRetry -Step "Creating Azure Storage container" -RetryOnPattern $script:ArmTransientPattern -Command {
+        az storage container create --name $ContainerName --account-name "$StorageAccountName" --only-show-errors | Out-Null
+    } | Out-Null
 
     Write-Host "Getting Azure Storage account connection string"
-    $ConnectionString = $(az storage account show-connection-string --name "$StorageAccountName" --resource-group "$ResourceGroup" --query connectionString -o tsv)
-    Stop-OnError -Step "Getting Azure Storage account connection string"
+    $ConnectionString = Invoke-WithRetry -Step "Getting Azure Storage account connection string" -RetryOnPattern $script:ArmTransientPattern -Command {
+        az storage account show-connection-string --name "$StorageAccountName" --resource-group "$ResourceGroup" --query connectionString -o tsv --only-show-errors
+    }
 
     return $ConnectionString
 }
