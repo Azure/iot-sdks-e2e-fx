@@ -6,11 +6,12 @@ function Get-AzureResourceGroupNamePrefix {
     Returns the resource group name prefix used by this repository's pipelines.
 
     .DESCRIPTION
-    Every resource group created by this framework is named "<prefix><guid>". The prefix is
+    Every resource group created by this framework is named "<prefix><guid>", or "<prefix><build id>"
+    by the pipeline templates (vsts/templates/steps-create-azure-resources.yaml). The prefix is
     intentionally unique to this repository so that the scheduled cleanup pipeline in
     vsts/cleanup-leftover-resources.yaml can safely identify and delete ONLY the resource groups
-    created by these pipelines. This is the single source of truth for the prefix; both
-    resource-group creation and the cleanup rely on it, so do not fork this value.
+    created by these pipelines. The pipeline templates (steps-create-azure-resources.yaml and
+    steps-destroy-azure-resources.yaml) repeat this prefix; change all three together.
     #>
     return "rg-iot-sdk-e2e-"
 }

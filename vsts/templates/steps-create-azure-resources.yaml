@@ -8,6 +8,13 @@ parameters:
 - name: disable_local_auth
   type: boolean
   default: true
+# Assembled from the build id, which every stage of the run can read, so the cleanup stage
+# (steps-destroy-azure-resources.yaml) names the same group without needing this job's artifact.
+# Keep the prefix in step with Get-AzureResourceGroupNamePrefix
+# (scripts/AzIotSdkTest/parts/ResourceGroups.ps1), which the scheduled cleanup matches on.
+- name: resource_group_name
+  type: string
+  default: 'rg-iot-sdk-e2e-$(Build.BuildId)'
 
 steps:
 - template: steps-ensure-e2e-fx-repo.yaml
@@ -20,7 +27,9 @@ steps:
     inlineScript: |
       Import-Module "$(Horton.FrameworkRoot)/scripts/AzIotSdkTest/AzIotSdkTest.psd1"
 
-      $ResourceGroupName = New-AzureResourceGroupName -OutFile "test_config/azure-resource-group-name.txt"
+      $ResourceGroupName = '${{ parameters.resource_group_name }}'
+      New-Item -ItemType Directory -Force -Path test_config | Out-Null
+      Set-Content -Path test_config/azure-resource-group-name.txt -Value $ResourceGroupName -NoNewline
       $LocalAuthArgs = @{}
       if ('${{ parameters.disable_local_auth }}' -eq 'true') {
         # Event Hubs allows five readers per partition per consumer group; steps-load-test-config.yaml
