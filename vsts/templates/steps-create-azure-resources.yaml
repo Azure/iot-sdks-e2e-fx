@@ -4,9 +4,10 @@ parameters:
   default: 'eastus2euap'
 # Creates the hub with local authentication disabled: tests then use Microsoft Entra ID for the
 # service APIs and read telemetry from an Event Hub it is routed to (steps-load-test-config.yaml).
+# Pass false only for a run that needs the hub's shared access keys.
 - name: disable_local_auth
   type: boolean
-  default: false
+  default: true
 
 steps:
 - template: steps-ensure-e2e-fx-repo.yaml

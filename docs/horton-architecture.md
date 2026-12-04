@@ -116,7 +116,7 @@ The `build_and_test` stage uses `steps-load-test-config.yaml` at the start of ea
 
 ### Local authentication disabled
 
-`steps-create-azure-resources.yaml` takes `disable_local_auth` (default `false`). `gate-horton.yaml` passes its own `disable_local_auth` runtime parameter, default `true`; queue it with `false` to run the same suites keyed. When `true`:
+`steps-create-azure-resources.yaml` takes `disable_local_auth` (default `true`), so every pipeline that uses it, including the SDK repositories' `horton-e2e` pipelines, gets a hub without shared access keys unless it passes `false`. `gate-horton.yaml` passes its own `disable_local_auth` runtime parameter, default `true`; queue it with `false` to run the same suites keyed. When `true`:
 
 - The hub is created with `disableLocalAuth` (`New-AzIotTestEnvironment -DisableLocalAuth -RouteTelemetryToEventHub -TelemetryEventHubConsumerGroups horton-1, ..., horton-12`). Its service APIs then take only Microsoft Entra ID, and device telemetry is routed to an Event Hub that takes only Microsoft Entra ID, since the built-in endpoint takes only shared access keys.
 - `IOTHUB-E2E-EVENTHUB-CONNECTION-STRING` names that Event Hub, without a key.
