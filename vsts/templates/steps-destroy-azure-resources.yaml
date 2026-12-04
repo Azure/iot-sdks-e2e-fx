@@ -20,7 +20,7 @@ steps:
     scriptType: 'bash'
     scriptLocation: 'inlineScript'
     inlineScript: |
-      set -e
+      set -eo pipefail
       AZURE_RESOURCE_GROUP='${{ parameters.resource_group_name }}'
       RECORDED_NAME_FILE="$(Pipeline.Workspace)/test_config/azure-resource-group-name.txt"
       if [ -f "$RECORDED_NAME_FILE" ]; then
