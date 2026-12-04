@@ -74,6 +74,9 @@ $script:IotTransientPattern = "\bIH5\d{5}\b|$($script:ArmServerErrorPattern)|$($
 $script:IdentityTransientPattern = 'IH400097|Unable to fetch credentials'
 # A data-plane call refused until a fresh IoT Hub Data Contributor grant reaches the hub.
 $script:DataPlaneAccessDeniedPattern = 'Unauthorized|Forbidden|AuthorizationFailed|IH401\d{3}|IH403\d{3}'
+# A missing enrollment: the DPS service API names its error code 'errorCode' or 'code', e.g.
+# {"code":404204,"message":"Not Found."}. Matched as a JSON field, not any 404xxx in the text.
+$script:DpsNotFoundPattern = '"(?:errorCode|code)"\s*:\s*404\d{3}\b'
 $script:AdrLinkMaxAttempts = 12
 # Whole-namespace recovery cycles: recreate and re-grant if the in-place link retries are exhausted.
 $script:AdrLinkMaxCycles = 2
@@ -716,8 +719,8 @@ function Get-DpsEnrollment {
         }
     }
     catch {
-        # The DPS error code, not any 404xxx in the text: the step name holds the enrollment id.
-        if ("$_" -match '"errorCode"\s*:\s*404\d{3}\b') {
+        # The step name holds the enrollment id, so only the error code field counts.
+        if ("$_" -match $script:DpsNotFoundPattern) {
             Write-Host "DPS enrollment $EnrollmentId does not exist yet."
             return $null
         }

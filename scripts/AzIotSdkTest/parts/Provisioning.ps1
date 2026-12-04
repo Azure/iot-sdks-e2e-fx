@@ -900,7 +900,8 @@ function Grant-IotHubDataContributorToSignedInPrincipal {
         return
     }
 
-    Invoke-WithRetry -Step "Reach the $IotHubName data plane with Entra ID" -RetryOnPattern $script:DataPlaneAccessDeniedPattern -MaxAttempts 6 -InitialDelaySeconds 20 -Command {
+    # The extension reports any failed ARM lookup of a hub created moments ago as "Unable to find IoT Hub".
+    Invoke-WithRetry -Step "Reach the $IotHubName data plane with Entra ID" -RetryOnPattern "$($script:DataPlaneAccessDeniedPattern)|Unable to find IoT Hub" -MaxAttempts 6 -InitialDelaySeconds 20 -Command {
         az iot hub device-identity list --hub-name "$IotHubName" --resource-group "$ResourceGroup" --auth-type login --top 1 --only-show-errors | Out-Null
     } | Out-Null
 }
