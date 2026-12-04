@@ -122,6 +122,20 @@ foreach ($Name in @($ManifestExports | Where-Object { $ExpectedExports -notconta
     $Problems.Add("The module exports '$Name', which is not in the expected contract; add it to tests/Validate-Module.ps1 deliberately.")
 }
 
+# --- a missing DPS enrollment is recognized ------------------------------
+$Module = Import-Module $ManifestPath -Force -PassThru
+try {
+    $DpsNotFoundPattern = & $Module { $script:DpsNotFoundPattern }
+    foreach ($Text in @('{"code":404204,"message":"Not Found."}', '{"errorCode": 404204, "message": "Not Found."}')) {
+        if ($Text -notmatch $DpsNotFoundPattern) { $Problems.Add("DpsNotFoundPattern does not match $Text.") }
+    }
+    if ('Read DPS enrollment (e2e-404204) failed: {"code":403000}' -match $DpsNotFoundPattern) {
+        $Problems.Add('DpsNotFoundPattern matches a 404xxx outside the error code field.')
+    }
+} finally {
+    Remove-Module -ModuleInfo $Module -Force
+}
+
 # --- the manifest agrees with the module ----------------------------------
 $Manifest = Import-PowerShellDataFile -Path $ManifestPath
 $Declared = @($Manifest.FunctionsToExport | Sort-Object)
