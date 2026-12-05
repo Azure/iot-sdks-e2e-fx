@@ -115,6 +115,15 @@ $Thrown = $null
 try { & $Connect *> $null } catch { $Thrown = $_.Exception.Message }
 $Puts = @($Stub.Calls | ?{ $_ -match '--method PUT' }).Count
 Assert ($Puts -eq 2 -and "$Thrown" -match '^ADR namespace link did not complete within 0 seconds') "adr-link-timeout-twice: expected 2 PUTs and the timeout raised, got $Puts PUT(s) and '$Thrown'."
+# A timed-out link that completed before the re-submit, leaving the namespace Failed, is reconciled
+# rather than PUT again, which ADR would reject as immutable.
+$LinkedNamespaceFailed = $Linked -replace '"provisioningState":"Succeeded"', '"provisioningState":"Failed"'
+Reset-Stub @('{}', $NoEndpoints, $LinkedNamespaceFailed, $LinkedNamespaceFailed, '{}', $Linked)
+$Thrown = $null
+try { & $Connect *> $null } catch { $Thrown = $_.Exception.Message }
+$Puts = @($Stub.Calls | ?{ $_ -match '--method PUT' }).Count
+$Patches = @($Stub.Calls | ?{ $_ -match '--method PATCH' }).Count
+Assert ($null -eq $Thrown -and $Puts -eq 1 -and $Patches -eq 1) "adr-link-timeout-settled: expected 1 PUT, 1 reconcile PATCH and no error, got $Puts PUT(s), $Patches PATCH(es) and '$Thrown'."
 
 # The api-version check lists each type at its api-version, on the host the module uses for it.
 Reset-Stub @('{"value":[]}', '{"value":[]}')
