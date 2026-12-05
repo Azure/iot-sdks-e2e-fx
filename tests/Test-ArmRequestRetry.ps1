@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-Checks that the ARM helpers retry throttling (429) and that the api-version check probes ARM itself,
-with `az` stubbed.
+Checks that the ARM helpers retry throttling (429), that the api-version check probes ARM itself,
+and that a timed-out ADR link is re-submitted once, with `az` stubbed.
 
 .DESCRIPTION
 Provisions nothing and needs no credentials. `az` is replaced by a stub that answers each call with
@@ -100,6 +100,31 @@ $InProgress = 'ERROR: Conflict({"error":{"code":"ResourceProvisioningInProgress"
 Reset-Stub @(@{ Error = $GatewayTimeout }, @{ Error = $InProgress }, '{"name":"ns"}', '{"properties":{"provisioningState":"Succeeded"}}', '{"name":"ns","id":"/ns"}')
 $Result = & $Module { param($Url) New-AzArmResource -Url $Url -Step 'ADR namespace' -Body @{ location = 'x' } } $Url
 Assert ($Result.id -eq '/ns' -and $Stub.Calls.Count -eq 5 -and @($Stub.Calls | ?{ $_ -match '--method PUT' }).Count -eq 3) "arm-resource-in-progress: expected 3 PUTs and the resource after 5 calls, got '$($Result | ConvertTo-Json -Compress)' after $($Stub.Calls.Count): $($Stub.Calls -join ' | ')"
+# Connect-AdrNamespace: a link that times out with no endpoint is re-submitted once; a second
+# timeout is raised. A zero timeout makes the first poll without a complete link time out.
+$NoEndpoints = '{"properties":{"provisioningState":"Succeeded"}}'
+$Linked = '{"properties":{"provisioningState":"Succeeded","messaging":{"endpoints":{"hub-1":{"linkingState":"Succeeded"}}},"provisioning":{"endpoints":{"dps-1":{"linkingState":"Succeeded"}}}}}'
+$Connect = { & $Module { Connect-AdrNamespace -NamespaceId '/subscriptions/s/resourceGroups/rg/providers/Microsoft.DeviceRegistry/namespaces/ns' -Location 'x' -IotHubId '/hub' -DpsId '/dps' -LinkTimeoutSeconds 0 } }
+Reset-Stub @('{}', $NoEndpoints, $NoEndpoints, '{}', $Linked)
+$Thrown = $null
+try { & $Connect *> $null } catch { $Thrown = $_.Exception.Message }
+$Puts = @($Stub.Calls | ?{ $_ -match '--method PUT' }).Count
+Assert ($null -eq $Thrown -and $Puts -eq 2) "adr-link-timeout-resubmit: expected the link re-submitted once and completed, got $Puts PUT(s) and '$Thrown'."
+Reset-Stub @('{}', $NoEndpoints, $NoEndpoints, '{}', $NoEndpoints)
+$Thrown = $null
+try { & $Connect *> $null } catch { $Thrown = $_.Exception.Message }
+$Puts = @($Stub.Calls | ?{ $_ -match '--method PUT' }).Count
+Assert ($Puts -eq 2 -and "$Thrown" -match '^ADR namespace link did not complete within 0 seconds') "adr-link-timeout-twice: expected 2 PUTs and the timeout raised, got $Puts PUT(s) and '$Thrown'."
+# A timed-out link that completed before the re-submit, leaving the namespace Failed, is reconciled
+# rather than PUT again, which ADR would reject as immutable.
+$LinkedNamespaceFailed = $Linked -replace '"provisioningState":"Succeeded"', '"provisioningState":"Failed"'
+Reset-Stub @('{}', $NoEndpoints, $LinkedNamespaceFailed, $LinkedNamespaceFailed, '{}', $Linked)
+$Thrown = $null
+try { & $Connect *> $null } catch { $Thrown = $_.Exception.Message }
+$Puts = @($Stub.Calls | ?{ $_ -match '--method PUT' }).Count
+$Patches = @($Stub.Calls | ?{ $_ -match '--method PATCH' }).Count
+Assert ($null -eq $Thrown -and $Puts -eq 1 -and $Patches -eq 1) "adr-link-timeout-settled: expected 1 PUT, 1 reconcile PATCH and no error, got $Puts PUT(s), $Patches PATCH(es) and '$Thrown'."
+
 # The api-version check lists each type at its api-version, on the host the module uses for it.
 Reset-Stub @('{"value":[]}', '{"value":[]}')
 & $Module { Assert-AzArmApiVersionAvailable -SubscriptionId 's' -ResourceTypes @(
