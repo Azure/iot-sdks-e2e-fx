@@ -78,6 +78,9 @@ $script:DataPlaneAccessDeniedPattern = 'Unauthorized|Forbidden|AuthorizationFail
 # {"code":404204,"message":"Not Found."}. Matched as a JSON field, not any 404xxx in the text.
 $script:DpsNotFoundPattern = '"(?:errorCode|code)"\s*:\s*404\d{3}\b'
 $script:AdrLinkMaxAttempts = 12
+# Attempts whose link may time out and still be re-submitted. Each costs a full link timeout, so
+# a link that keeps stalling is raised rather than retried for every attempt.
+$script:AdrLinkMaxTimedOutAttempts = 1
 # Whole-namespace recovery cycles: recreate and re-grant if the in-place link retries are exhausted.
 $script:AdrLinkMaxCycles = 2
 
@@ -205,8 +208,10 @@ function Connect-AdrNamespace {
     asynchronously. The link runs as the namespace identity, so one attempted before that identity's
     grants have replicated fails on a role-propagation error -- either outright, or by settling the
     endpoint to Failed once it runs. A failed endpoint is re-PUTtable, so the link is re-submitted
-    against the same namespace, whose identity keeps replicating. A failure for any other reason is
-    final and is raised on the spot.
+    against the same namespace, whose identity keeps replicating. A link that does not complete
+    within -LinkTimeoutSeconds is re-submitted once; a second timeout is raised. A timed-out link that
+    has settled by then is not re-submitted, as its endpoints are immutable; its outcome is handled
+    as any other. A failure for any other reason is final and is raised on the spot.
 
     Linking can also leave the namespace at provisioningState=Failed with the endpoint Succeeded.
     That is healed here, because otherwise device registration later fails with errorCode 403000.
@@ -246,34 +251,52 @@ function Connect-AdrNamespace {
         }
     }
 
+    $TimedOutAttempts = 0
+    $TimedOut = $false
     for ($Attempt = 1; $Attempt -le $script:AdrLinkMaxAttempts; $Attempt++) {
         # A failed endpoint can leave the namespace in a non-terminal state (Accepted) for a while,
         # and ARM rejects any write until it settles (409 ResourceProvisioningInProgress).
+        $LinkSettled = $false
         if ($Attempt -gt 1) {
             $SettleDeadline = (Get-Date).AddSeconds(300)
             while ($true) {
-                $State = (Invoke-AzRest -Url $Url -AllowFailure).properties.provisioningState
+                $Settling = Invoke-AzRest -Url $Url -AllowFailure
+                $State = $Settling.properties.provisioningState
                 # An unreadable namespace is not waited on; the 409 retry below covers a busy one.
                 if ($null -eq $State -or $State -in @("Succeeded", "Failed", "Canceled") -or (Get-Date) -ge $SettleDeadline) { break }
                 Write-Host "Waiting for the ADR namespace to settle before re-submitting the link (provisioningState=$State)."
                 Start-Sleep -Seconds 15
             }
+            # A timed-out link can still finish meanwhile, and re-sending its endpoints then is
+            # rejected as immutable. Its outcome is judged by the poll below instead.
+            if ($TimedOut) {
+                $SettledMessaging = @($Settling.properties.messaging.endpoints.PSObject.Properties | ?{ $null -ne $_ })
+                $SettledProvisioning = @($Settling.properties.provisioning.endpoints.PSObject.Properties | ?{ $null -ne $_ })
+                $SettledStates = @($SettledMessaging + $SettledProvisioning | %{ $_.Value.linkingState })
+                $LinkSettled = "Failed" -in $SettledStates -or ($SettledMessaging.Count -gt 0 -and $SettledProvisioning.Count -gt 0 -and
+                    @($SettledStates | ?{ $_ -ne "Succeeded" }).Count -eq 0)
+            }
         }
 
-        Write-Host "Linking IoT Hub and DPS to ADR namespace (attempt $Attempt of $($script:AdrLinkMaxAttempts))"
-        # Retries a link REJECTED outright; an accepted link that later fails is handled below.
-        # Throws rather than exiting: a rejected link is recoverable by the cycle around this, and
-        # Stop-OnError would otherwise end the run before the catch could see it.
-        Invoke-WithRetry -Step "Link IoT Hub and DPS to ADR namespace" -ThrowOnFailure `
-            -RetryOnPattern "$($script:AdrRolePropagationPattern)|$($script:ArmTransientPattern)|ResourceProvisioningInProgress" -MaxAttempts 3 -Command {
-            Invoke-AzRest -Method PUT -Url $Url -Body $LinkBody
-        } | Out-Null
+        if ($LinkSettled) {
+            Write-Host "The timed-out ADR namespace link has since settled; not re-submitting it."
+        } else {
+            Write-Host "Linking IoT Hub and DPS to ADR namespace (attempt $Attempt of $($script:AdrLinkMaxAttempts))"
+            # Retries a link REJECTED outright; an accepted link that later fails is handled below.
+            # Throws rather than exiting: a rejected link is recoverable by the cycle around this, and
+            # Stop-OnError would otherwise end the run before the catch could see it.
+            Invoke-WithRetry -Step "Link IoT Hub and DPS to ADR namespace" -ThrowOnFailure `
+                -RetryOnPattern "$($script:AdrRolePropagationPattern)|$($script:ArmTransientPattern)|ResourceProvisioningInProgress" -MaxAttempts 3 -Command {
+                Invoke-AzRest -Method PUT -Url $Url -Body $LinkBody
+            } | Out-Null
+        }
 
         # Endpoint linkingState is the source of truth: the namespace itself can read Succeeded while
         # an endpoint is still InProgress, and a failed endpoint is where the reason is recorded.
         $Deadline = (Get-Date).AddSeconds($LinkTimeoutSeconds)
         $Reads = 0
         $ReadFailures = 0
+        $TimedOut = $false
         while ($true) {
             # As in Wait-AzProvisioningState, a failed read during a poll that runs for minutes is
             # transient and says nothing about the link, so it costs an attempt rather than the run.
@@ -333,11 +356,24 @@ function Connect-AdrNamespace {
                 } else {
                     ""
                 }
-                throw "ADR namespace link did not complete within $LinkTimeoutSeconds seconds (endpoint states: $($States -join ', ')).$Unreadable"
+                $TimeoutMessage = "ADR namespace link did not complete within $LinkTimeoutSeconds seconds (endpoint states: $($States -join ', ')).$Unreadable"
+                # An accepted link can stall with no endpoint ever reporting a state; re-submitting it
+                # starts the link again.
+                if ($TimedOutAttempts -lt $script:AdrLinkMaxTimedOutAttempts -and $Attempt -lt $script:AdrLinkMaxAttempts) {
+                    $TimedOut = $true
+                    break
+                }
+                throw $TimeoutMessage
             }
 
             Write-Host "Waiting for ADR namespace link (endpoint states: $($States -join ', '))$(if ($ReadFailures) { " [$ReadFailures of $Reads namespace reads failed]" })."
             Start-Sleep -Seconds 15
+        }
+
+        if ($TimedOut) {
+            $TimedOutAttempts++
+            Write-Host "$TimeoutMessage Re-submitting the link."
+            continue
         }
 
         if ($Failed.Count -eq 0) {
