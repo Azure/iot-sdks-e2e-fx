@@ -1,9 +1,18 @@
+parameters:
+# Must match resource_group_name in steps-create-azure-resources.yaml.
+- name: resource_group_name
+  type: string
+  default: 'rg-iot-sdk-e2e-$(Build.BuildId)'
+
 steps:
 - checkout: none
 
+# The artifact still wins when present (runs that named the group with a random GUID), but a setup
+# job that never published it is exactly the case this cleanup must survive.
 - download: current
   artifact: test_config
   displayName: Download artifact (test config)
+  continueOnError: true
 
 - task: AzureCLI@2
   inputs:
@@ -11,10 +20,22 @@ steps:
     scriptType: 'bash'
     scriptLocation: 'inlineScript'
     inlineScript: |
-      set -e
-      export AZURE_RESOURCE_GROUP=$(cat "$(Pipeline.Workspace)/test_config/azure-resource-group-name.txt")
+      set -eo pipefail
+      AZURE_RESOURCE_GROUP='${{ parameters.resource_group_name }}'
+      RECORDED_NAME_FILE="$(Pipeline.Workspace)/test_config/azure-resource-group-name.txt"
+      if [ -f "$RECORDED_NAME_FILE" ]; then
+        RECORDED_NAME=$(tr -d '[:space:]' < "$RECORDED_NAME_FILE")
+        if [ -n "$RECORDED_NAME" ]; then AZURE_RESOURCE_GROUP="$RECORDED_NAME"; fi
+      fi
+      # A setup cancelled before it created anything leaves nothing to delete. --output tsv pins
+      # the format, which agents can configure (az config set core.output=...).
+      GROUP_EXISTS=$(az group exists --name "$AZURE_RESOURCE_GROUP" --output tsv | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+      if [ "$GROUP_EXISTS" != "true" ]; then
+        echo "Resource group $AZURE_RESOURCE_GROUP does not exist; nothing to delete."
+        exit 0
+      fi
       echo "Deleting Azure resource group: $AZURE_RESOURCE_GROUP"
-      az group delete --name $AZURE_RESOURCE_GROUP --yes --no-wait
+      az group delete --name "$AZURE_RESOURCE_GROUP" --yes --no-wait
   displayName: Destroy Azure Resource Group
   condition: always()
 
