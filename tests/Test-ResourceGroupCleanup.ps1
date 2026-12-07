@@ -85,6 +85,15 @@ Assert ($Thrown -match 'ci-not-permanent' -and $Thrown -notmatch 'ci-old') "-Wai
 Assert ($global:PollCount -eq 2) "-Wait must check until no group is still being deleted; checked $($global:PollCount) time(s), expected 2."
 Assert (($Explained -join ',') -eq 'ci-not-permanent') "-Wait must read the activity log of the failed group only; read '$($Explained -join ',')'."
 
+# -Wait stops at the deadline: a group still deleting is reported without reading its activity log.
+$global:Polls = @(, @(@{ name = 'ci-old'; state = 'Deleting' }))
+$global:Calls.Clear(); $global:PollCount = 0
+$Thrown = $null
+try { Remove-LeftoverAzureResourceGroups -Prefix 'ci-' -Wait -WaitTimeoutMinutes 0 | Out-Null } catch { $Thrown = "$_" }
+Assert ($Thrown -match 'ci-old') "-Wait must throw naming a group still being deleted at the deadline; threw '$Thrown'."
+Assert ($global:PollCount -eq 1) "-Wait must stop checking at the deadline; checked $($global:PollCount) time(s), expected 1."
+Assert (@($Calls | ?{ $_ -match '^monitor activity-log' }).Count -eq 0) "-Wait must not read the activity log of a group still being deleted."
+
 # -Wait returns once every queued deletion is done.
 $global:Polls = @(, @())
 $global:PollCount = 0
