@@ -96,7 +96,7 @@ function Remove-LeftoverAzureResourceGroups {
     Deletes resource groups created by this repository's pipelines that are older than a threshold.
 
     .DESCRIPTION
-    Finds every resource group whose name starts with -Prefix (which defaults to the value returned
+    Finds every resource group whose name starts with a -Prefix (which defaults to the value returned
     by Get-AzureResourceGroupNamePrefix, i.e. only the resource groups created by this framework's
     pipelines) and deletes those whose 'CreatedOn' tag shows they were created more than
     -MinimumAgeHours hours ago. Resource groups created within the last -MinimumAgeHours hours are
@@ -117,7 +117,7 @@ function Remove-LeftoverAzureResourceGroups {
     the activity log error of each group whose deletion failed, and throws if any group remains.
 
     .PARAMETER Prefix
-    Resource group name prefix to match. Defaults to Get-AzureResourceGroupNamePrefix (this
+    Resource group name prefixes to match. Defaults to Get-AzureResourceGroupNamePrefix (this
     repository's prefix). Another repository that reuses this function should pass the prefix its
     own pipelines use, so that only its resource groups are considered for deletion.
 
@@ -145,9 +145,10 @@ function Remove-LeftoverAzureResourceGroups {
     Deletes matching resource groups older than 3 hours.
 
     .EXAMPLE
-    PS> Remove-LeftoverAzureResourceGroups -Prefix 'CSDKE2E' -MinimumAgeHours 8 -Wait
+    PS> Remove-LeftoverAzureResourceGroups -Prefix 'CSDKE2E', 'DotnetE2E' -MinimumAgeHours 8 -Wait
 
-    Deletes matching resource groups older than 8 hours, and fails if any of them is not deleted.
+    Deletes resource groups matching either prefix and older than 8 hours, and fails if any of them
+    is not deleted.
 
     .EXAMPLE
     PS> Remove-LeftoverAzureResourceGroups -WhatIf
@@ -157,7 +158,7 @@ function Remove-LeftoverAzureResourceGroups {
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
-        [string]$Prefix = $(Get-AzureResourceGroupNamePrefix),
+        [string[]]$Prefix = @(Get-AzureResourceGroupNamePrefix),
         [int]$MinimumAgeHours = 3,
         [int]$UntaggedMinimumAgeHours = 24,
         [switch]$Wait,
@@ -169,7 +170,7 @@ function Remove-LeftoverAzureResourceGroups {
     $UntaggedCutoff = $Now.AddHours(-$UntaggedMinimumAgeHours)
 
     Write-Host "Cleanup run (UTC)     : $($Now.ToString('o'))"
-    Write-Host "Resource group prefix : '$Prefix'"
+    Write-Host "Resource group prefix : '$($Prefix -join "', '")'"
     Write-Host "Minimum age to delete : $MinimumAgeHours hour(s) (delete when created at or before $($Cutoff.ToString('o')))"
     Write-Host "Untagged grace period : $UntaggedMinimumAgeHours hour(s) after this cleanup first observes the group"
 
@@ -177,10 +178,11 @@ function Remove-LeftoverAzureResourceGroups {
     Stop-OnError -Step "List Azure resource groups" -Throw
 
     $Groups = @($RawJson | ConvertFrom-Json | Where-Object {
-        $_.name -and $_.name.StartsWith($Prefix, [System.StringComparison]::OrdinalIgnoreCase)
+        $GroupName = $_.name
+        $GroupName -and @($Prefix | Where-Object { $GroupName.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
     })
 
-    Write-Host "Found $($Groups.Count) resource group(s) matching prefix '$Prefix'."
+    Write-Host "Found $($Groups.Count) resource group(s) matching the prefix(es)."
 
     $Deleted = [System.Collections.Generic.List[string]]::new()
     $Skipped = [System.Collections.Generic.List[string]]::new()

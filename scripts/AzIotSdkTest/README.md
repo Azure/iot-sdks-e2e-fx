@@ -149,12 +149,12 @@ Remove-AzIotStaleTestDevices -ResourceGroup <rg> -IotHubName <hub> -DpsName <dps
 ### Leftover resource groups
 
 `Remove-LeftoverAzureResourceGroups` deletes the resource groups starting with
-`-Prefix` that are older than `-MinimumAgeHours`, as the scheduled
+any of the `-Prefix` values that are older than `-MinimumAgeHours`, as the scheduled
 [`steps-cleanup-leftover-resources.yaml`](../../vsts/templates/steps-cleanup-leftover-resources.yaml)
 does.
 
 ```powershell
-Remove-LeftoverAzureResourceGroups -Prefix <prefix> [-MinimumAgeHours 3] `
+Remove-LeftoverAzureResourceGroups -Prefix <prefix>[, <prefix>...] [-MinimumAgeHours 3] `
     [-Wait [-WaitTimeoutMinutes 60]] [-WhatIf]
 ```
 

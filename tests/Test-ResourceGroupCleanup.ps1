@@ -52,6 +52,11 @@ Assert (($Stamped -join ',') -eq 'ci-untagged') "stamped '$($Stamped -join ',')'
 Assert ((@($Calls | ?{ $_ -match '^group list' }) -join '') -match 'permanent:tags\.AzIotSdkTestPermanent') "the group list must read the AzIotSdkTestPermanent tag."
 Assert (@($Calls | ?{ $_ -match '^group list' }).Count -eq 1) "without -Wait, the cleanup must not wait for the deletions."
 
+$global:Calls.Clear()
+Remove-LeftoverAzureResourceGroups -Prefix 'ci-old', 'other-' | Out-Null
+$Deleted = @($Calls | ?{ $_ -match '^group delete --name (\S+)' } | %{ ($_ -split ' ')[3] } | Sort-Object)
+Assert (($Deleted -join ',') -eq 'ci-old,other-old') "with two prefixes, deleted '$($Deleted -join ',')', expected 'ci-old,other-old'."
+
 # -Wait: ci-old is still deleting at the first check and gone at the second; ci-not-permanent's
 # deletion failed, so it is listed again as 'Succeeded'.
 & (Get-Module AzIotSdkTest) { $script:DeletionPollSeconds = 0 }
