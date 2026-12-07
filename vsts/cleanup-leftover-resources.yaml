@@ -20,6 +20,8 @@ stages:
 - stage: cleanup
   jobs:
   - job: cleanup_leftover_resources
+    # Longer than the cleanup's 60-minute wait for deletions.
+    timeoutInMinutes: 90
     pool:
       vmImage: 'ubuntu-24.04'
     steps:

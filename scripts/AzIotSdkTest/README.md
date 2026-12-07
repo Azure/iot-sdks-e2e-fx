@@ -146,6 +146,25 @@ Remove-AzIotStaleTestDevices -ResourceGroup <rg> -IotHubName <hub> -DpsName <dps
   device. A device whose registration or ADR device could not be deleted stays
   on the hub, for the next run to find, and the cmdlet fails.
 
+### Leftover resource groups
+
+`Remove-LeftoverAzureResourceGroups` deletes the resource groups starting with
+any of the `-Prefix` values that are older than `-MinimumAgeHours`, as the scheduled
+[`steps-cleanup-leftover-resources.yaml`](../../vsts/templates/steps-cleanup-leftover-resources.yaml)
+does.
+
+```powershell
+Remove-LeftoverAzureResourceGroups -Prefix <prefix>[, <prefix>...] [-MinimumAgeHours 3] `
+    [-Wait [-WaitTimeoutMinutes 60]] [-WhatIf]
+```
+
+* Deletions are queued. With `-Wait`, it waits for them, prints the activity
+  log error of each group that failed to delete, and throws if any group
+  remains. Use `-Wait` in scheduled cleanups, not in a pipeline deleting its own
+  group.
+* A group tagged `AzIotSdkTestPermanent=true` is kept (see above). A group with
+  no `CreatedOn` tag is deleted 24 h after the cleanup first sees it.
+
 ## .NET SDK e2e test configuration
 
 `New-AzIotNetSDKE2ETestConfig` writes one environment per call. For an MQTT v3

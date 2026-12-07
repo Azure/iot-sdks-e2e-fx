@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
 Drives Remove-LeftoverAzureResourceGroups with `az` stubbed, and checks which resource groups it
-deletes, stamps and keeps, permanent ones included; and that updating an existing permanent group
-keeps its tag.
+deletes, stamps and keeps, permanent ones included; that -Wait waits for the deletions and fails on
+a group whose deletion failed; and that updating an existing permanent group keeps its tag.
 
 .DESCRIPTION
 Deletes nothing and needs no credentials. `az` is replaced by a stub that lists fixed resource
@@ -50,6 +50,56 @@ $Stamped = @($Calls | ?{ $_ -match '^rest --method PATCH --url \S+/rg/(\S+)/prov
 Assert (($Deleted -join ',') -eq 'ci-not-permanent,ci-old') "deleted '$($Deleted -join ',')', expected 'ci-not-permanent,ci-old'."
 Assert (($Stamped -join ',') -eq 'ci-untagged') "stamped '$($Stamped -join ',')', expected 'ci-untagged': a permanent group must not be stamped."
 Assert ((@($Calls | ?{ $_ -match '^group list' }) -join '') -match 'permanent:tags\.AzIotSdkTestPermanent') "the group list must read the AzIotSdkTestPermanent tag."
+Assert (@($Calls | ?{ $_ -match '^group list' }).Count -eq 1) "without -Wait, the cleanup must not wait for the deletions."
+
+$global:Calls.Clear()
+Remove-LeftoverAzureResourceGroups -Prefix 'ci-old', 'other-' | Out-Null
+$Deleted = @($Calls | ?{ $_ -match '^group delete --name (\S+)' } | %{ ($_ -split ' ')[3] } | Sort-Object)
+Assert (($Deleted -join ',') -eq 'ci-old,other-old') "with two prefixes, deleted '$($Deleted -join ',')', expected 'ci-old,other-old'."
+
+# -Wait: ci-old is still deleting at the first check and gone at the second; ci-not-permanent's
+# deletion failed, so it is listed again as 'Succeeded'.
+& (Get-Module AzIotSdkTest) { $script:DeletionPollSeconds = 0 }
+$global:Polls = @(
+    @(@{ name = 'ci-old'; state = 'Deleting' }, @{ name = 'ci-not-permanent'; state = 'Succeeded' }),
+    @(@{ name = 'ci-not-permanent'; state = 'Succeeded' })
+)
+function global:az {
+    $Joined = @($args | %{ "$_" }) -join ' '
+    $global:Calls.Add($Joined)
+    $global:LASTEXITCODE = 0
+    if ($Joined -match '^group list .*provisioningState') {
+        $Poll = $global:Polls[[math]::Min($global:PollCount, $global:Polls.Count - 1)]
+        $global:PollCount++
+        return (ConvertTo-Json -Depth 3 -InputObject @($Poll))
+    }
+    if ($Joined -match '^group list') { return (ConvertTo-Json -Depth 3 -InputObject $Groups) }
+    if ($Joined -match '^monitor activity-log list') { return "2026-01-01T00:00:00Z`tMicrosoft.Resources/subscriptions/resourceGroups/delete`t/rg/ci-not-permanent`tConflict" }
+    return ''
+}
+$global:Calls.Clear(); $global:PollCount = 0
+$Thrown = $null
+try { Remove-LeftoverAzureResourceGroups -Prefix 'ci-' -Wait | Out-Null } catch { $Thrown = "$_" }
+$Explained = @($Calls | ?{ $_ -match '^monitor activity-log list --resource-group (\S+)' } | %{ ($_ -split ' ')[4] })
+Assert ($Thrown -match 'ci-not-permanent' -and $Thrown -notmatch 'ci-old') "-Wait must throw naming only the group whose deletion failed; threw '$Thrown'."
+Assert ($global:PollCount -eq 2) "-Wait must check until no group is still being deleted; checked $($global:PollCount) time(s), expected 2."
+Assert (($Explained -join ',') -eq 'ci-not-permanent') "-Wait must read the activity log of the failed group only; read '$($Explained -join ',')'."
+
+# -Wait stops at the deadline: a group still deleting is reported without reading its activity log.
+$global:Polls = @(, @(@{ name = 'ci-old'; state = 'Deleting' }))
+$global:Calls.Clear(); $global:PollCount = 0
+$Thrown = $null
+try { Remove-LeftoverAzureResourceGroups -Prefix 'ci-' -Wait -WaitTimeoutMinutes 0 | Out-Null } catch { $Thrown = "$_" }
+Assert ($Thrown -match 'ci-old') "-Wait must throw naming a group still being deleted at the deadline; threw '$Thrown'."
+Assert ($global:PollCount -eq 1) "-Wait must stop checking at the deadline; checked $($global:PollCount) time(s), expected 1."
+Assert (@($Calls | ?{ $_ -match '^monitor activity-log' }).Count -eq 0) "-Wait must not read the activity log of a group still being deleted."
+
+# -Wait returns once every queued deletion is done.
+$global:Polls = @(, @())
+$global:PollCount = 0
+$Thrown = $null
+try { Remove-LeftoverAzureResourceGroups -Prefix 'ci-' -Wait | Out-Null } catch { $Thrown = "$_" }
+Assert ($null -eq $Thrown) "-Wait must not throw when every group is deleted; threw '$Thrown'."
 
 # Updating an existing permanent group without -Permanent must keep the tag: the update replaces every tag.
 $global:ExistingGroupTags = @{ AzIotSdkTestPermanent = 'true'; CreatedOn = $Old }
