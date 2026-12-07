@@ -49,6 +49,12 @@ $script:FirstObservedTagName = "CleanupFirstObservedOn"
 # Tag -Permanent puts on a resource group; the cleanup never deletes a group carrying it as 'true'.
 $script:PermanentTagName = "AzIotSdkTestPermanent"
 
+# Seconds between checks while Remove-LeftoverAzureResourceGroups -Wait waits for deletions.
+$script:DeletionPollSeconds = 30
+
+# Failed deletions whose cause Remove-LeftoverAzureResourceGroups -Wait reads from the activity log.
+$script:MaxDeletionFailuresToExplain = 10
+
 function ConvertTo-UtcDateTime {
     <#
     .SYNOPSIS
@@ -106,7 +112,9 @@ function Remove-LeftoverAzureResourceGroups {
     A resource group tagged 'AzIotSdkTestPermanent=true' (see New-AzIotTestEnvironment -Permanent)
     is never deleted or stamped, whatever its name and age.
 
-    Deletions are issued with '--no-wait'; this function returns after queuing them.
+    Deletions are issued with '--no-wait'. Without -Wait, this function returns after queuing them,
+    so a deletion that fails later goes unnoticed. With -Wait, it waits for them to finish, prints
+    the activity log error of each group whose deletion failed, and throws if any group remains.
 
     .PARAMETER Prefix
     Resource group name prefix to match. Defaults to Get-AzureResourceGroupNamePrefix (this
@@ -123,10 +131,23 @@ function Remove-LeftoverAzureResourceGroups {
     group is unknown and the grace period is the only thing protecting an in-flight run. Default
     is 24.
 
+    .PARAMETER Wait
+    Waits for the queued deletions to finish and throws if any resource group remains. Meant for
+    scheduled cleanups; a pipeline deleting its own group should not wait.
+
+    .PARAMETER WaitTimeoutMinutes
+    With -Wait, how long to wait for the deletions before reporting the groups still being deleted
+    as failures. Default is 60.
+
     .EXAMPLE
     PS> Remove-LeftoverAzureResourceGroups -MinimumAgeHours 3
 
     Deletes matching resource groups older than 3 hours.
+
+    .EXAMPLE
+    PS> Remove-LeftoverAzureResourceGroups -Prefix 'CSDKE2E' -MinimumAgeHours 8 -Wait
+
+    Deletes matching resource groups older than 8 hours, and fails if any of them is not deleted.
 
     .EXAMPLE
     PS> Remove-LeftoverAzureResourceGroups -WhatIf
@@ -138,7 +159,9 @@ function Remove-LeftoverAzureResourceGroups {
     param(
         [string]$Prefix = $(Get-AzureResourceGroupNamePrefix),
         [int]$MinimumAgeHours = 3,
-        [int]$UntaggedMinimumAgeHours = 24
+        [int]$UntaggedMinimumAgeHours = 24,
+        [switch]$Wait,
+        [int]$WaitTimeoutMinutes = 60
     )
 
     $Now = (Get-Date).ToUniversalTime()
@@ -270,9 +293,78 @@ function Remove-LeftoverAzureResourceGroups {
     if ($Stamped.Count -gt 0) { Write-Host "Stamped: $($Stamped -join ', ')" }
     if ($Failed.Count -gt 0)  { Write-Host "Failed : $($Failed -join ', ')" }
 
+    $Remaining = @()
+    if ($Wait -and $Deleted.Count -gt 0) {
+        $Remaining = @(Wait-ResourceGroupDeletion -Names $Deleted -TimeoutMinutes $WaitTimeoutMinutes)
+    }
+
     if ($Failed.Count -gt 0) {
         throw "$($Failed.Count) resource group deletion(s) could not be queued."
     }
+    if ($Remaining.Count -gt 0) {
+        throw "$($Remaining.Count) resource group(s) were not deleted: $($Remaining -join ', ')."
+    }
+}
+
+function Wait-ResourceGroupDeletion {
+    <#
+    .SYNOPSIS
+    Waits for queued resource group deletions to finish, and returns the groups that remain.
+
+    .DESCRIPTION
+    A group is deleted once it is no longer listed. A group still listed in a state other than
+    'Deleting' has failed its deletion; one still 'Deleting' at the timeout has not finished. For
+    the first few failed groups, prints the error of their latest failed deletion from the activity
+    log.
+    #>
+    param(
+        [string[]]$Names,
+        [int]$TimeoutMinutes
+    )
+
+    Write-Host ""
+    Write-Host "Waiting up to $TimeoutMinutes minute(s) for $($Names.Count) deletion(s) to finish."
+    $Deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+    while ($true) {
+        # Sleeps first, so that a listing taken right after queuing cannot miss the 'Deleting' state.
+        Start-Sleep -Seconds $script:DeletionPollSeconds
+        $RawJson = az group list --query "[].{name:name, state:properties.provisioningState}" -o json --only-show-errors
+        if ($LASTEXITCODE -ne 0) {
+            # Polling is itself the retry: a failed listing only ends the wait at the deadline.
+            $global:LASTEXITCODE = 0
+            if ((Get-Date) -ge $Deadline) { throw "Could not list Azure resource groups to check the deletions." }
+            Write-Warning "Could not list Azure resource groups; retrying."
+            continue
+        }
+        $States = @{}
+        foreach ($Group in @($RawJson | ConvertFrom-Json)) { $States[$Group.name] = $Group.state }
+
+        $Deleting = @($Names | Where-Object { $States[$_] -eq 'Deleting' })
+        $NotDeleting = @($Names | Where-Object { $States.ContainsKey($_) -and $States[$_] -ne 'Deleting' })
+        if ($Deleting.Count -eq 0 -or (Get-Date) -ge $Deadline) { break }
+        Write-Host "$($Deleting.Count) group(s) still being deleted."
+    }
+
+    Write-Host "Deleted after waiting: $($Names.Count - $Deleting.Count - $NotDeleting.Count) of $($Names.Count)."
+    foreach ($Name in $Deleting) {
+        Write-Host "TIMEOUT $Name : still being deleted after $TimeoutMinutes minute(s)."
+    }
+    $Explained = 0
+    foreach ($Name in $NotDeleting) {
+        Write-Host "FAILED $Name : deletion failed; the group is '$($States[$Name])'."
+        if ($Explained -ge $script:MaxDeletionFailuresToExplain) { continue }
+        $Explained++
+        $Errors = az monitor activity-log list --resource-group $Name --offset 1d --max-events 200 `
+            --query "[?status.value=='Failed' && ends_with(operationName.value, '/delete')].[eventTimestamp, operationName.value, resourceId, properties.statusMessage] | [:3]" `
+            -o tsv --only-show-errors
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Could not read the activity log of $Name (az exit code $LASTEXITCODE)."
+            $global:LASTEXITCODE = 0
+            continue
+        }
+        foreach ($Line in @($Errors | Where-Object { $_ })) { Write-Host "       $Line" }
+    }
+    return @($NotDeleting) + @($Deleting)
 }
 
 
