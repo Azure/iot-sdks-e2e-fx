@@ -396,8 +396,9 @@ function Clear-AdrNamespaceChildren {
     the deletion of its resource group fails with it. Children are deleted in the order ADR
     accepts: registry devices and certificate policies, then issuing CAs, then root CAs. Each step
     deletes the children of every namespace before waiting for all of them, because ADR deletes
-    are asynchronous and waiting on each in turn would take hours. Nothing here throws: a child
-    left behind only means its group's deletion may fail, and the next cleanup tries again.
+    are asynchronous and waiting on each in turn would take hours. No request runs past -Deadline.
+    Nothing here throws or exits: a child left behind only means its group's deletion may fail,
+    and the next cleanup tries again.
     #>
     param(
         [string[]]$ResourceGroupNames,
@@ -413,22 +414,34 @@ function Clear-AdrNamespaceChildren {
     $NamespaceIds = @($NamespaceIds | ?{ $_ -and ($_ -split '/')[4] -in $ResourceGroupNames })
     if ($NamespaceIds.Count -eq 0) { return }
     Write-Host "Deleting the children of $($NamespaceIds.Count) ADR namespace(s) in the groups to delete."
+    try {
+        Get-EntraAccessToken -Resource $script:ArmEndpoint -Throw | Out-Null
+    }
+    catch {
+        Write-Warning "Could not get an ARM token; ADR namespaces not emptied: $_"
+        $global:LASTEXITCODE = 0
+        return
+    }
 
     $Version = "api-version=$($script:AdrApiVersion)"
     $DevicesAndPolicies = [System.Collections.Generic.List[string]]::new()
     $IssuingAuthorities = [System.Collections.Generic.List[string]]::new()
     $RootAuthorities = [System.Collections.Generic.List[string]]::new()
     foreach ($NamespaceId in $NamespaceIds) {
+        if ((Get-Date) -ge $Deadline) {
+            Write-Warning "Deadline reached while listing ADR namespace children; namespaces from $NamespaceId on not emptied."
+            break
+        }
         try {
-            Get-AdrRegistryDevices -AdrNamespaceIds $NamespaceId |
+            Get-AdrRegistryDevices -AdrNamespaceIds $NamespaceId -Deadline $Deadline |
                 %{ $DevicesAndPolicies.Add("$($script:ArmEndpoint)$($_.ResourceId)?api-version=$($script:AdrRegistryDeviceApiVersion)") }
         }
         catch {
             Write-Warning "Could not list the devices of ADR namespace ${NamespaceId}: $_"
         }
         try {
-            foreach ($Authority in @(Get-ArmResourceList -Uri "$($script:ArmEndpoint)$NamespaceId/certificateAuthorities?$Version" -Description "the certificate authorities of $NamespaceId")) {
-                Get-ArmResourceList -Uri "$($script:ArmEndpoint)$($Authority.id)/certificatePolicies?$Version" -Description "the certificate policies of $($Authority.id)" |
+            foreach ($Authority in @(Get-ArmResourceList -Uri "$($script:ArmEndpoint)$NamespaceId/certificateAuthorities?$Version" -Description "the certificate authorities of $NamespaceId" -Deadline $Deadline)) {
+                Get-ArmResourceList -Uri "$($script:ArmEndpoint)$($Authority.id)/certificatePolicies?$Version" -Description "the certificate policies of $($Authority.id)" -Deadline $Deadline |
                     %{ $DevicesAndPolicies.Add("$($script:ArmEndpoint)$($_.id)?$Version") }
                 $Url = "$($script:ArmEndpoint)$($Authority.id)?$Version"
                 if ($Authority.properties.certificateAuthorityType -eq 'Root') { $RootAuthorities.Add($Url) } else { $IssuingAuthorities.Add($Url) }
@@ -439,11 +452,18 @@ function Clear-AdrNamespaceChildren {
         }
     }
 
-    $Remaining = @(
-        Remove-ArmResourcesTogether -Urls $DevicesAndPolicies -Deadline $Deadline
-        Remove-ArmResourcesTogether -Urls $IssuingAuthorities -Deadline $Deadline
-        Remove-ArmResourcesTogether -Urls $RootAuthorities -Deadline $Deadline
-    )
+    try {
+        $Remaining = @(
+            Remove-ArmResourcesTogether -Urls $DevicesAndPolicies -Deadline $Deadline
+            Remove-ArmResourcesTogether -Urls $IssuingAuthorities -Deadline $Deadline
+            Remove-ArmResourcesTogether -Urls $RootAuthorities -Deadline $Deadline
+        )
+    }
+    catch {
+        Write-Warning "Emptying ADR namespaces stopped: $_"
+        $global:LASTEXITCODE = 0
+        return
+    }
     foreach ($Url in $Remaining) { Write-Warning "ADR resource not deleted: $($Url -replace '^https://[^/]+|\?.*$')" }
 }
 
@@ -451,17 +471,22 @@ function Remove-ArmResourcesTogether {
     <#
     .SYNOPSIS
     Deletes ARM resources, then waits for all of them until -Deadline; returns the URLs of those
-    whose delete was rejected or that still exist.
+    whose delete was rejected, not sent before -Deadline, or that still exist. Throws when no ARM
+    token can be had.
     #>
     param(
         [string[]]$Urls,
         [datetime]$Deadline
     )
 
-    $Authorization = { Get-EntraAccessToken -Resource $script:ArmEndpoint }
+    $Authorization = { Get-EntraAccessToken -Resource $script:ArmEndpoint -Throw }
     $Pending = [System.Collections.Generic.List[string]]::new()
     foreach ($Url in $Urls) {
-        $Response = Invoke-ServiceRestRequest -Method DELETE -Uri $Url -Authorization $Authorization
+        if ((Get-Date) -ge $Deadline) {
+            $Url
+            continue
+        }
+        $Response = Invoke-ServiceRestRequest -Method DELETE -Uri $Url -Authorization $Authorization -Deadline $Deadline
         if ($Response.Status -eq 404) { continue }
         if ($Response.Status -notin 200, 202, 204) {
             Write-Warning "DELETE $($Url -replace '^https://[^/]+|\?.*$'): HTTP $($Response.Status) $($Response.Text)"
@@ -472,9 +497,10 @@ function Remove-ArmResourcesTogether {
     }
 
     while ($Pending.Count -gt 0 -and (Get-Date) -lt $Deadline) {
-        Start-Sleep -Seconds $script:ArmDeletePollSeconds
+        Start-Sleep -Seconds ([Math]::Max(0, [Math]::Min($script:ArmDeletePollSeconds, ($Deadline - (Get-Date)).TotalSeconds)))
         foreach ($Url in @($Pending)) {
-            if ((Invoke-ServiceRestRequest -Method GET -Uri $Url -Authorization $Authorization).Status -eq 404) {
+            if ((Get-Date) -ge $Deadline) { break }
+            if ((Invoke-ServiceRestRequest -Method GET -Uri $Url -Authorization $Authorization -Deadline $Deadline).Status -eq 404) {
                 [void]$Pending.Remove($Url)
             }
         }

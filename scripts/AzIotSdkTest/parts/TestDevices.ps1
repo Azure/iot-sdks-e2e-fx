@@ -343,11 +343,14 @@ function Get-AdrRegistryDevices {
     Every registry device of the ADR namespaces: NamespaceId, ResourceId, DeviceId (its
     externalDeviceId, or its name) and LastChangeUtc (its latest ARM create or update time).
     #>
-    param([string[]]$AdrNamespaceIds)
+    param(
+        [string[]]$AdrNamespaceIds,
+        [datetime]$Deadline = [datetime]::MaxValue
+    )
 
     foreach ($NamespaceId in $AdrNamespaceIds) {
         $Uri = "$($script:ArmEndpoint)$NamespaceId/registryDevices?api-version=$($script:AdrRegistryDeviceApiVersion)"
-        foreach ($AdrDevice in @(Get-ArmResourceList -Uri $Uri -Description "the devices of ADR namespace $NamespaceId")) {
+        foreach ($AdrDevice in @(Get-ArmResourceList -Uri $Uri -Description "the devices of ADR namespace $NamespaceId" -Deadline $Deadline)) {
             $DeviceId = [string]$AdrDevice.properties.externalDeviceId
             if (-not $DeviceId) { $DeviceId = [string]$AdrDevice.name }
             $LastChangeUtc = @($AdrDevice.systemData.createdAt, $AdrDevice.systemData.lastModifiedAt) |
@@ -361,15 +364,17 @@ function Get-ArmResourceList {
     <#
     .SYNOPSIS
     Every resource an ARM list -Uri returns, following nextLink; throws naming -Description when a
-    page cannot be read.
+    page or a token cannot be read before -Deadline.
     #>
     param(
         [string]$Uri,
-        [string]$Description
+        [string]$Description,
+        [datetime]$Deadline = [datetime]::MaxValue
     )
 
     while ($Uri) {
-        $Response = Invoke-ServiceRestRequest -Method GET -Uri $Uri -Authorization { Get-EntraAccessToken -Resource $script:ArmEndpoint }
+        $Response = Invoke-ServiceRestRequest -Method GET -Uri $Uri -Deadline $Deadline `
+            -Authorization { Get-EntraAccessToken -Resource $script:ArmEndpoint -Throw }
         if ($Response.Status -ne 200) {
             throw "Listing $Description failed: HTTP $($Response.Status) $($Response.Text)"
         }
@@ -573,15 +578,18 @@ function Get-EntraAccessToken {
     <#
     .SYNOPSIS
     A Microsoft Entra ID authorization header for -Resource, reused until 3 minutes before it
-    expires (one minute when the CLI does not say).
+    expires (one minute when the CLI does not say). Exits on failure, or throws with -Throw.
     #>
-    param([Parameter(Mandatory = $true)][string]$Resource)
+    param(
+        [Parameter(Mandatory = $true)][string]$Resource,
+        [switch]$Throw
+    )
 
     if ($null -eq $script:EntraAccessTokens) { $script:EntraAccessTokens = @{} }
     $Cached = $script:EntraAccessTokens[$Resource]
     if ($null -eq $Cached -or [DateTime]::UtcNow -gt $Cached.RenewUtc) {
         $Token = az account get-access-token --resource $Resource --query "{accessToken:accessToken, expiresOn:expires_on}" -o json --only-show-errors | ConvertFrom-Json
-        Stop-OnError -Step "Get a Microsoft Entra ID token for $Resource"
+        Stop-OnError -Step "Get a Microsoft Entra ID token for $Resource" -Throw:$Throw
         $RenewUtc = if ($Token.expiresOn) { [DateTimeOffset]::FromUnixTimeSeconds([long]$Token.expiresOn).UtcDateTime.AddMinutes(-3) }
             else { [DateTime]::UtcNow.AddMinutes(1) }
         $Cached = @{ Header = "Bearer $($Token.accessToken)"; RenewUtc = $RenewUtc }
@@ -599,6 +607,9 @@ function Invoke-ServiceRestRequest {
 
     .PARAMETER Authorization
     Returns the Authorization header; called for each attempt, so a token can be renewed.
+
+    .PARAMETER Deadline
+    No attempt starts, waits or runs past it; the request then returns Status 0.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$Method,
@@ -606,7 +617,8 @@ function Invoke-ServiceRestRequest {
         [Parameter(Mandatory = $true)][scriptblock]$Authorization,
         $Body = $null,
         [Hashtable]$Headers = @{},
-        [int]$MaxAttempts = 6
+        [int]$MaxAttempts = 6,
+        [datetime]$Deadline = [datetime]::MaxValue
     )
 
     $RequestHeaders = @{}
@@ -614,17 +626,22 @@ function Invoke-ServiceRestRequest {
     $Content = if ($null -ne $Body) { ConvertTo-Json -InputObject $Body -Depth 10 -Compress }
 
     for ($Attempt = 1; ; $Attempt++) {
+        $RemainingSeconds = ($Deadline - (Get-Date)).TotalSeconds
+        if ($RemainingSeconds -lt 1) {
+            return [pscustomobject]@{ Status = 0; Text = 'Deadline reached.'; Json = $null; Continuation = $null }
+        }
         $RequestHeaders['Authorization'] = & $Authorization
-        $Response = Send-ServiceHttpRequest -Method $Method -Uri $Uri -Headers $RequestHeaders -Content $Content
+        $Response = Send-ServiceHttpRequest -Method $Method -Uri $Uri -Headers $RequestHeaders -Content $Content `
+            -TimeoutSec ([int][Math]::Min(100.0, [Math]::Ceiling($RemainingSeconds)))
         $Retriable = $Response.Status -eq 0 -or $Response.Status -in 408, 429 -or $Response.Status -ge 500
-        if (-not $Retriable -or $Attempt -ge $MaxAttempts) {
+        $DelaySeconds = if ($Response.Status -eq 429) { 10 + (Get-Random -Maximum 20) } else { [Math]::Min(60, [Math]::Pow(2, $Attempt)) }
+        if (-not $Retriable -or $Attempt -ge $MaxAttempts -or (Get-Date).AddSeconds($DelaySeconds) -ge $Deadline) {
             $Json = $null
             if (-not [string]::IsNullOrWhiteSpace($Response.Text)) {
                 try { $Json = ConvertFrom-Json -InputObject $Response.Text } catch { $Json = $null }
             }
             return [pscustomobject]@{ Status = $Response.Status; Text = $Response.Text; Json = $Json; Continuation = $Response.Continuation }
         }
-        $DelaySeconds = if ($Response.Status -eq 429) { 10 + (Get-Random -Maximum 20) } else { [Math]::Min(60, [Math]::Pow(2, $Attempt)) }
         Write-Host "$Method $($Uri -replace '\?.*'): HTTP $($Response.Status); retrying in $DelaySeconds s."
         Start-Sleep -Seconds $DelaySeconds
     }
@@ -640,10 +657,11 @@ function Send-ServiceHttpRequest {
         [string]$Method,
         [string]$Uri,
         [Hashtable]$Headers,
-        [string]$Content
+        [string]$Content,
+        [int]$TimeoutSec = 100
     )
 
-    $Request = @{ Method = $Method; Uri = $Uri; Headers = $Headers; UseBasicParsing = $true; TimeoutSec = 100 }
+    $Request = @{ Method = $Method; Uri = $Uri; Headers = $Headers; UseBasicParsing = $true; TimeoutSec = $TimeoutSec }
     if ($Content) {
         $Request.Body = [Text.Encoding]::UTF8.GetBytes($Content)
         $Request.ContentType = 'application/json; charset=utf-8'

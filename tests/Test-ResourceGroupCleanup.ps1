@@ -146,6 +146,24 @@ $Expected = 'DELETE d1,DELETE p1,DELETE e2e,DELETE e2e-root,group delete --name 
 Assert (($Order -join ',') -eq $Expected) "ADR namespace children and group deleted in order '$($Order -join ',')', expected '$Expected'."
 Assert (@($Calls | ?{ $_ -match 'resourceGroups/ci-recent/' }).Count -eq 0) "the ADR namespace of a group that is kept must not be touched."
 
+# The ADR step is bounded and best-effort: with no time left it sends no ADR request, and an ARM
+# token failure (which would otherwise exit) stops it with a warning; the group is queued either way.
+$global:Calls.Clear()
+Remove-LeftoverAzureResourceGroups -Prefix "ci-" -AdrNamespaceTimeoutMinutes 0 -WarningAction SilentlyContinue | Out-Null
+$Order = @($Calls | ?{ $_ -match '^(GET|DELETE) |^group delete --name ci-old' } | %{ $_ -replace ' --yes.*' })
+Assert (($Order -join ',') -eq 'group delete --name ci-old') "with no time left, expected only the group delete, got '$($Order -join ',')'."
+& (Get-Module AzIotSdkTest) {
+    function script:Get-EntraAccessToken([string]$Resource, [switch]$Throw) {
+        if (@($global:Calls | ?{ $_ -match '^DELETE ' }).Count -eq 0) { return 'Bearer stub' }
+        if ($Throw) { throw 'stub token failure' }
+        exit 1
+    }
+}
+$global:Calls.Clear()
+Remove-LeftoverAzureResourceGroups -Prefix "ci-" -WarningAction SilentlyContinue | Out-Null
+$Order = @($Calls | ?{ $_ -match '^DELETE |^group delete --name ci-old' } | %{ ($_ -replace '^DELETE .*/', 'DELETE ') -replace ' --yes.*' })
+Assert (($Order -join ',') -eq 'DELETE d1,group delete --name ci-old') "after an ARM token failure, expected 'DELETE d1,group delete --name ci-old', got '$($Order -join ',')'."
+
 # Updating an existing permanent group without -Permanent must keep the tag: the update replaces every tag.
 $global:ExistingGroupTags = @{ AzIotSdkTestPermanent = 'true'; CreatedOn = $Old }
 $global:PatchedTags = $null
