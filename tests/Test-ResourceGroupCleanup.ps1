@@ -101,6 +101,51 @@ $Thrown = $null
 try { Remove-LeftoverAzureResourceGroups -Prefix 'ci-' -Wait | Out-Null } catch { $Thrown = "$_" }
 Assert ($null -eq $Thrown) "-Wait must not throw when every group is deleted; threw '$Thrown'."
 
+# ADR namespaces in groups to delete are emptied first: devices and policies, then issuing CAs, then
+# roots, each deleted before any is awaited, and only then are the groups queued. A namespace in a
+# group that is kept is left alone; a rejected delete does not stop the cleanup.
+$Arm = 'https://management.azure.com'
+$Namespace = '/subscriptions/s/resourceGroups/ci-old/providers/Microsoft.DeviceRegistry/namespaces/ns'
+$KeptNamespace = '/subscriptions/s/resourceGroups/ci-recent/providers/Microsoft.DeviceRegistry/namespaces/ns'
+function global:az {
+    $Joined = @($args | %{ "$_" }) -join ' '
+    $global:Calls.Add($Joined)
+    $global:LASTEXITCODE = 0
+    if ($Joined -match '^resource list --resource-type Microsoft.DeviceRegistry/namespaces') { return (ConvertTo-Json -InputObject @($Namespace, $KeptNamespace)) }
+    if ($Joined -match '^group list') { return (ConvertTo-Json -Depth 3 -InputObject $Groups) }
+    return ''
+}
+& (Get-Module AzIotSdkTest) {
+    $script:ArmDeletePollSeconds = 0
+    function script:Get-EntraAccessToken { 'Bearer stub' }
+    function script:Send-ServiceHttpRequest([string]$Method, [string]$Uri) {
+        $Path = $Uri -replace '^https://management\.azure\.com|\?.*$'
+        $global:Calls.Add("$Method $Path")
+        $Ns = '/subscriptions/s/resourceGroups/ci-old/providers/Microsoft.DeviceRegistry/namespaces/ns'
+        $List = { param($Items) @{ Status = 200; Text = (ConvertTo-Json -Depth 5 -InputObject @{ value = @($Items) }) } }
+        if ($Method -eq 'GET') {
+            switch ($Path) {
+                "$Ns/registryDevices" { return & $List @(@{ id = "$Ns/registryDevices/d1"; name = 'd1' }) }
+                "$Ns/certificateAuthorities" {
+                    return & $List @(@{ id = "$Ns/certificateAuthorities/e2e-root"; properties = @{ certificateAuthorityType = 'Root' } },
+                        @{ id = "$Ns/certificateAuthorities/e2e"; properties = @{ certificateAuthorityType = 'ICA' } })
+                }
+                "$Ns/certificateAuthorities/e2e/certificatePolicies" { return & $List @(@{ id = "$Ns/certificateAuthorities/e2e/certificatePolicies/p1" }) }
+                "$Ns/certificateAuthorities/e2e-root/certificatePolicies" { return & $List @() }
+            }
+            return @{ Status = 404; Text = '' }
+        }
+        if ($Path -eq "$Ns/registryDevices/d1") { return @{ Status = 400; Text = 'stub rejection' } }
+        return @{ Status = 202; Text = '' }
+    }
+}
+$global:Calls.Clear()
+Remove-LeftoverAzureResourceGroups -Prefix "ci-" -WarningAction SilentlyContinue | Out-Null
+$Order = @($Calls | ?{ $_ -match '^DELETE |^group delete --name ci-old' } | %{ ($_ -replace '^DELETE .*/', 'DELETE ') -replace ' --yes.*' })
+$Expected = 'DELETE d1,DELETE p1,DELETE e2e,DELETE e2e-root,group delete --name ci-old'
+Assert (($Order -join ',') -eq $Expected) "ADR namespace children and group deleted in order '$($Order -join ',')', expected '$Expected'."
+Assert (@($Calls | ?{ $_ -match 'resourceGroups/ci-recent/' }).Count -eq 0) "the ADR namespace of a group that is kept must not be touched."
+
 # Updating an existing permanent group without -Permanent must keep the tag: the update replaces every tag.
 $global:ExistingGroupTags = @{ AzIotSdkTestPermanent = 'true'; CreatedOn = $Old }
 $global:PatchedTags = $null

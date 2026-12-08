@@ -347,20 +347,34 @@ function Get-AdrRegistryDevices {
 
     foreach ($NamespaceId in $AdrNamespaceIds) {
         $Uri = "$($script:ArmEndpoint)$NamespaceId/registryDevices?api-version=$($script:AdrRegistryDeviceApiVersion)"
-        while ($Uri) {
-            $Response = Invoke-ServiceRestRequest -Method GET -Uri $Uri -Authorization { Get-EntraAccessToken -Resource $script:ArmEndpoint }
-            if ($Response.Status -ne 200) {
-                throw "Listing the devices of ADR namespace $NamespaceId failed: HTTP $($Response.Status) $($Response.Text)"
-            }
-            foreach ($AdrDevice in @($Response.Json.value | ?{ $_ })) {
-                $DeviceId = [string]$AdrDevice.properties.externalDeviceId
-                if (-not $DeviceId) { $DeviceId = [string]$AdrDevice.name }
-                $LastChangeUtc = @($AdrDevice.systemData.createdAt, $AdrDevice.systemData.lastModifiedAt) |
-                    %{ ConvertTo-UtcDateTime -Value $_ } | ?{ $null -ne $_ } | Sort-Object -Descending | Select-Object -First 1
-                [pscustomobject]@{ NamespaceId = $NamespaceId; ResourceId = [string]$AdrDevice.id; DeviceId = $DeviceId; LastChangeUtc = $LastChangeUtc }
-            }
-            $Uri = [string]$Response.Json.nextLink
+        foreach ($AdrDevice in @(Get-ArmResourceList -Uri $Uri -Description "the devices of ADR namespace $NamespaceId")) {
+            $DeviceId = [string]$AdrDevice.properties.externalDeviceId
+            if (-not $DeviceId) { $DeviceId = [string]$AdrDevice.name }
+            $LastChangeUtc = @($AdrDevice.systemData.createdAt, $AdrDevice.systemData.lastModifiedAt) |
+                %{ ConvertTo-UtcDateTime -Value $_ } | ?{ $null -ne $_ } | Sort-Object -Descending | Select-Object -First 1
+            [pscustomobject]@{ NamespaceId = $NamespaceId; ResourceId = [string]$AdrDevice.id; DeviceId = $DeviceId; LastChangeUtc = $LastChangeUtc }
         }
+    }
+}
+
+function Get-ArmResourceList {
+    <#
+    .SYNOPSIS
+    Every resource an ARM list -Uri returns, following nextLink; throws naming -Description when a
+    page cannot be read.
+    #>
+    param(
+        [string]$Uri,
+        [string]$Description
+    )
+
+    while ($Uri) {
+        $Response = Invoke-ServiceRestRequest -Method GET -Uri $Uri -Authorization { Get-EntraAccessToken -Resource $script:ArmEndpoint }
+        if ($Response.Status -ne 200) {
+            throw "Listing $Description failed: HTTP $($Response.Status) $($Response.Text)"
+        }
+        @($Response.Json.value | ?{ $_ })
+        $Uri = [string]$Response.Json.nextLink
     }
 }
 

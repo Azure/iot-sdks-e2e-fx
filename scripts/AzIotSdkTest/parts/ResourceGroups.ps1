@@ -55,6 +55,9 @@ $script:DeletionPollSeconds = 30
 # Failed deletions whose cause Remove-LeftoverAzureResourceGroups -Wait reads from the activity log.
 $script:MaxDeletionFailuresToExplain = 10
 
+# Seconds between checks while Remove-ArmResourcesTogether waits for asynchronous deletes.
+$script:ArmDeletePollSeconds = 20
+
 function ConvertTo-UtcDateTime {
     <#
     .SYNOPSIS
@@ -112,6 +115,11 @@ function Remove-LeftoverAzureResourceGroups {
     A resource group tagged 'AzIotSdkTestPermanent=true' (see New-AzIotTestEnvironment -Permanent)
     is never deleted or stamped, whatever its name and age.
 
+    An ADR namespace that still has certificate authorities refuses deletion, and so blocks the
+    deletion of its resource group. Before queuing the deletions, the cleanup therefore deletes
+    the registry devices, certificate policies and certificate authorities of the ADR namespaces
+    in those groups (see Clear-AdrNamespaceChildren), for at most -AdrNamespaceTimeoutMinutes.
+
     Deletions are issued with '--no-wait'. Without -Wait, this function returns after queuing them,
     so a deletion that fails later goes unnoticed. With -Wait, it waits for them to finish, prints
     the activity log error of each group whose deletion failed, and throws if any group remains.
@@ -139,6 +147,11 @@ function Remove-LeftoverAzureResourceGroups {
     With -Wait, how long to wait for the deletions before reporting the groups still being deleted
     as failures. Default is 60.
 
+    .PARAMETER AdrNamespaceTimeoutMinutes
+    How long to wait for the children of the ADR namespaces in the groups to be deleted. A group
+    whose namespace is not emptied by then is still queued for deletion; that deletion may fail,
+    and the next run tries again. Default is 15.
+
     .EXAMPLE
     PS> Remove-LeftoverAzureResourceGroups -MinimumAgeHours 3
 
@@ -162,7 +175,8 @@ function Remove-LeftoverAzureResourceGroups {
         [int]$MinimumAgeHours = 3,
         [int]$UntaggedMinimumAgeHours = 24,
         [switch]$Wait,
-        [int]$WaitTimeoutMinutes = 60
+        [int]$WaitTimeoutMinutes = 60,
+        [int]$AdrNamespaceTimeoutMinutes = 15
     )
 
     $Now = (Get-Date).ToUniversalTime()
@@ -184,6 +198,7 @@ function Remove-LeftoverAzureResourceGroups {
 
     Write-Host "Found $($Groups.Count) resource group(s) matching the prefix(es)."
 
+    $ToDelete = [System.Collections.Generic.List[string]]::new()
     $Deleted = [System.Collections.Generic.List[string]]::new()
     $Skipped = [System.Collections.Generic.List[string]]::new()
     $Stamped = [System.Collections.Generic.List[string]]::new()
@@ -248,14 +263,7 @@ function Remove-LeftoverAzureResourceGroups {
             }
 
             Write-Host "DELETE $Name : $Reason; first observed $ObservedAgeHours h ago, exceeding the $UntaggedMinimumAgeHours h untagged grace period ($RunUrl)."
-            az group delete --name $Name --yes --no-wait --only-show-errors | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                Write-Warning "Failed to queue deletion of $Name (az exit code $LASTEXITCODE)."
-                $Failed.Add($Name)
-            } else {
-                $Deleted.Add($Name)
-            }
-
+            $ToDelete.Add($Name)
             continue
         }
 
@@ -276,9 +284,17 @@ function Remove-LeftoverAzureResourceGroups {
         }
 
         Write-Host "DELETE $Name : age $AgeHours h exceeds $MinimumAgeHours h (created $CreatedOnDisplay; $RunUrl)."
+        $ToDelete.Add($Name)
+    }
+
+    if ($ToDelete.Count -gt 0) {
+        Clear-AdrNamespaceChildren -ResourceGroupNames $ToDelete -Deadline (Get-Date).AddMinutes($AdrNamespaceTimeoutMinutes)
+    }
+    foreach ($Name in $ToDelete) {
         az group delete --name $Name --yes --no-wait --only-show-errors | Out-Null
         if ($LASTEXITCODE -ne 0) {
             Write-Warning "Failed to queue deletion of $Name (az exit code $LASTEXITCODE)."
+            $global:LASTEXITCODE = 0
             $Failed.Add($Name)
         } else {
             $Deleted.Add($Name)
@@ -367,6 +383,103 @@ function Wait-ResourceGroupDeletion {
         foreach ($Line in @($Errors | Where-Object { $_ })) { Write-Host "       $Line" }
     }
     return @($NotDeleting) + @($Deleting)
+}
+
+function Clear-AdrNamespaceChildren {
+    <#
+    .SYNOPSIS
+    Deletes the registry devices, certificate policies and certificate authorities of the ADR
+    namespaces in resource groups about to be deleted.
+
+    .DESCRIPTION
+    An ADR namespace with a certificate authority refuses deletion (NamespaceDeleteNotReady), and
+    the deletion of its resource group fails with it. Children are deleted in the order ADR
+    accepts: registry devices and certificate policies, then issuing CAs, then root CAs. Each step
+    deletes the children of every namespace before waiting for all of them, because ADR deletes
+    are asynchronous and waiting on each in turn would take hours. Nothing here throws: a child
+    left behind only means its group's deletion may fail, and the next cleanup tries again.
+    #>
+    param(
+        [string[]]$ResourceGroupNames,
+        [datetime]$Deadline
+    )
+
+    $NamespaceIds = @(az resource list --resource-type Microsoft.DeviceRegistry/namespaces --query "[].id" -o json --only-show-errors | ConvertFrom-Json)
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Could not list ADR namespaces (az exit code $LASTEXITCODE); their groups' deletion may fail."
+        $global:LASTEXITCODE = 0
+        return
+    }
+    $NamespaceIds = @($NamespaceIds | ?{ $_ -and ($_ -split '/')[4] -in $ResourceGroupNames })
+    if ($NamespaceIds.Count -eq 0) { return }
+    Write-Host "Deleting the children of $($NamespaceIds.Count) ADR namespace(s) in the groups to delete."
+
+    $Version = "api-version=$($script:AdrApiVersion)"
+    $DevicesAndPolicies = [System.Collections.Generic.List[string]]::new()
+    $IssuingAuthorities = [System.Collections.Generic.List[string]]::new()
+    $RootAuthorities = [System.Collections.Generic.List[string]]::new()
+    foreach ($NamespaceId in $NamespaceIds) {
+        try {
+            Get-AdrRegistryDevices -AdrNamespaceIds $NamespaceId |
+                %{ $DevicesAndPolicies.Add("$($script:ArmEndpoint)$($_.ResourceId)?api-version=$($script:AdrRegistryDeviceApiVersion)") }
+        }
+        catch {
+            Write-Warning "Could not list the devices of ADR namespace ${NamespaceId}: $_"
+        }
+        try {
+            foreach ($Authority in @(Get-ArmResourceList -Uri "$($script:ArmEndpoint)$NamespaceId/certificateAuthorities?$Version" -Description "the certificate authorities of $NamespaceId")) {
+                Get-ArmResourceList -Uri "$($script:ArmEndpoint)$($Authority.id)/certificatePolicies?$Version" -Description "the certificate policies of $($Authority.id)" |
+                    %{ $DevicesAndPolicies.Add("$($script:ArmEndpoint)$($_.id)?$Version") }
+                $Url = "$($script:ArmEndpoint)$($Authority.id)?$Version"
+                if ($Authority.properties.certificateAuthorityType -eq 'Root') { $RootAuthorities.Add($Url) } else { $IssuingAuthorities.Add($Url) }
+            }
+        }
+        catch {
+            Write-Warning "Could not list the certificate authorities of ADR namespace ${NamespaceId}: $_"
+        }
+    }
+
+    $Remaining = @(
+        Remove-ArmResourcesTogether -Urls $DevicesAndPolicies -Deadline $Deadline
+        Remove-ArmResourcesTogether -Urls $IssuingAuthorities -Deadline $Deadline
+        Remove-ArmResourcesTogether -Urls $RootAuthorities -Deadline $Deadline
+    )
+    foreach ($Url in $Remaining) { Write-Warning "ADR resource not deleted: $($Url -replace '^https://[^/]+|\?.*$')" }
+}
+
+function Remove-ArmResourcesTogether {
+    <#
+    .SYNOPSIS
+    Deletes ARM resources, then waits for all of them until -Deadline; returns the URLs of those
+    whose delete was rejected or that still exist.
+    #>
+    param(
+        [string[]]$Urls,
+        [datetime]$Deadline
+    )
+
+    $Authorization = { Get-EntraAccessToken -Resource $script:ArmEndpoint }
+    $Pending = [System.Collections.Generic.List[string]]::new()
+    foreach ($Url in $Urls) {
+        $Response = Invoke-ServiceRestRequest -Method DELETE -Uri $Url -Authorization $Authorization
+        if ($Response.Status -eq 404) { continue }
+        if ($Response.Status -notin 200, 202, 204) {
+            Write-Warning "DELETE $($Url -replace '^https://[^/]+|\?.*$'): HTTP $($Response.Status) $($Response.Text)"
+            $Url
+            continue
+        }
+        $Pending.Add($Url)
+    }
+
+    while ($Pending.Count -gt 0 -and (Get-Date) -lt $Deadline) {
+        Start-Sleep -Seconds $script:ArmDeletePollSeconds
+        foreach ($Url in @($Pending)) {
+            if ((Invoke-ServiceRestRequest -Method GET -Uri $Url -Authorization $Authorization).Status -eq 404) {
+                [void]$Pending.Remove($Url)
+            }
+        }
+    }
+    $Pending
 }
 
 
