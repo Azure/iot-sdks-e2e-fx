@@ -278,6 +278,38 @@ Limits:
   and registers symmetric-key and X.509 devices (individual and group) on it;
   it also creates a keyless MQTT v5 environment unless `includeMqttv5` is false.
 
+### An existing DPS
+
+`Disable-AzIotDpsLocalAuth` disables local authentication on a DPS that already
+exists, such as the DPS of a permanent environment. `Enable-AzIotDpsLocalAuth`
+reverts it.
+
+```powershell
+Disable-AzIotDpsLocalAuth -ResourceGroup <rg> -DpsName <dps> `
+    -DataPlaneServicePrincipalIds <pipeline-identity-object-id>[, ...] [-WhatIf]
+
+# Rollback: keys accepted again; role assignments are kept.
+Enable-AzIotDpsLocalAuth -ResourceGroup <rg> -DpsName <dps>
+```
+
+* Move every consumer of the DPS keys (enrollment writes, registration-state
+  reads, cleanup) to Microsoft Entra ID first: a key is refused once this
+  returns. Device attestation is not affected.
+* It checks that ARM serves `2026-11-01` (or `DPS_LOCAL_AUTH_API_VERSION`) on
+  the DPS's ARM host, grants Device Provisioning Service Data Contributor to the
+  signed-in principal and each `-DataPlaneServicePrincipalIds`, and waits until
+  the DPS accepts the signed-in principal's token. Then it writes the DPS back,
+  as read at that api-version, with `properties.disableLocalAuth = true`
+  (conditional on its ETag), and reads it back.
+* Idempotent: a rerun adds missing grants and does not write a DPS that is
+  already keyless. A write at an older api-version (`az iot dps update`,
+  `az iot dps linked-hub create`) can turn local authentication back on; run it
+  again after any such write.
+* The caller needs to write the DPS and assign roles on it (e.g. Owner, or
+  Contributor plus Role Based Access Control Administrator).
+* It returns `DpsName`, `DpsId`, `ServiceHostName`, `LocalAuthDisabled` and
+  `Changed`.
+
 ## ARM requests
 
 * The preview api-versions an environment is created with are checked before
