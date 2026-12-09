@@ -26,7 +26,8 @@ function Disable-AzIotDpsLocalAuth {
     Idempotent: missing grants are added and a DPS already without local authentication is not
     written. Writing the DPS at an older api-version ('az iot dps update', 'az iot dps linked-hub
     create', ...) can turn local authentication back on; run this again after any such write.
-    Enable-AzIotDpsLocalAuth reverts it.
+    Enable-AzIotDpsLocalAuth reverts it. -WhatIf and -Confirm cover the grants and the write as one
+    operation: without it, only reads are made.
 
     .PARAMETER ResourceGroup
     Resource group of the DPS.
@@ -50,8 +51,10 @@ function Disable-AzIotDpsLocalAuth {
         [string[]]$DataPlaneServicePrincipalIds = @()
     )
 
+    # One decision for the grants and the write: a write without the grants would lock out the consumers.
+    $Apply = $PSCmdlet.ShouldProcess($DpsName, "Grant Device Provisioning Service Data Contributor to the signed-in principal and $(@($DataPlaneServicePrincipalIds).Count) service principal(s), then set properties.disableLocalAuth to true")
     return Set-DpsLocalAuthDisabled -ResourceGroup $ResourceGroup -DpsName $DpsName -LocalAuthDisabled $true `
-        -DataPlaneServicePrincipalIds $DataPlaneServicePrincipalIds -Cmdlet $PSCmdlet
+        -DataPlaneServicePrincipalIds $DataPlaneServicePrincipalIds -Apply $Apply
 }
 
 function Enable-AzIotDpsLocalAuth {
@@ -82,7 +85,8 @@ function Enable-AzIotDpsLocalAuth {
         [Parameter(Mandatory = $true)][string]$DpsName
     )
 
-    return Set-DpsLocalAuthDisabled -ResourceGroup $ResourceGroup -DpsName $DpsName -LocalAuthDisabled $false -Cmdlet $PSCmdlet
+    $Apply = $PSCmdlet.ShouldProcess($DpsName, 'Set properties.disableLocalAuth to false')
+    return Set-DpsLocalAuthDisabled -ResourceGroup $ResourceGroup -DpsName $DpsName -LocalAuthDisabled $false -Apply $Apply
 }
 
 function Set-DpsLocalAuthDisabled {
@@ -91,18 +95,18 @@ function Set-DpsLocalAuthDisabled {
     Brings properties.disableLocalAuth of an existing DPS to -LocalAuthDisabled; see
     Disable-AzIotDpsLocalAuth.
 
-    .PARAMETER Cmdlet
-    The calling cmdlet, whose -WhatIf and -Confirm govern the role grants and the DPS write.
+    .PARAMETER Apply
+    Whether to grant and write, as the caller's ShouldProcess decided; reads only otherwise.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$ResourceGroup,
         [Parameter(Mandatory = $true)][string]$DpsName,
         [Parameter(Mandatory = $true)][bool]$LocalAuthDisabled,
         [string[]]$DataPlaneServicePrincipalIds = @(),
-        [Parameter(Mandatory = $true)][System.Management.Automation.PSCmdlet]$Cmdlet
+        [Parameter(Mandatory = $true)][bool]$Apply
     )
 
-    # -WhatIf and -Confirm apply to the grants and the write, through $Cmdlet; not to the temp files every read uses.
+    # The caller's -WhatIf and -Confirm are in $Apply; they must not reach the temp files every read uses.
     $WhatIfPreference = $false
     $ConfirmPreference = 'None'
 
@@ -110,10 +114,10 @@ function Set-DpsLocalAuthDisabled {
     Stop-OnError -Step "Get Device Provisioning Service ($DpsName)"
     $ArmHost = Get-DpsArmHost -Location $Dps.location
     Assert-AzArmApiVersionAvailable -SubscriptionId $Dps.id.Split('/')[2] -ResourceTypes @(
-        @{ Type = 'Microsoft.Devices/provisioningServices'; ApiVersion = $script:DpsLocalAuthApiVersion; ArmHost = $ArmHost })
+        @{ Type = 'Microsoft.Devices/provisioningServices'; ApiVersion = $script:DpsLocalAuthApiVersion; ArmHost = $ArmHost; ResourceId = $Dps.id })
     $DpsUrl = "$ArmHost$($Dps.id)?api-version=$($script:DpsLocalAuthApiVersion)"
 
-    if ($LocalAuthDisabled -and $Cmdlet.ShouldProcess($DpsName, "Grant Device Provisioning Service Data Contributor to the signed-in principal and $(@($DataPlaneServicePrincipalIds).Count) service principal(s)")) {
+    if ($LocalAuthDisabled -and $Apply) {
         Grant-DpsDataContributor -DpsId $Dps.id -DpsName $DpsName -ResourceGroup $ResourceGroup -ServicePrincipalIds $DataPlaneServicePrincipalIds
     }
 
@@ -121,7 +125,7 @@ function Set-DpsLocalAuthDisabled {
     $Changed = $false
     if ($Current -eq $LocalAuthDisabled) {
         Write-Host "Device Provisioning Service $DpsName already has properties.disableLocalAuth $($LocalAuthDisabled.ToString().ToLowerInvariant())."
-    } elseif ($Cmdlet.ShouldProcess($DpsName, "Set properties.disableLocalAuth to $($LocalAuthDisabled.ToString().ToLowerInvariant())")) {
+    } elseif ($Apply) {
         Update-AzArmResource -Url $DpsUrl -Step "Set properties.disableLocalAuth of $DpsName to $LocalAuthDisabled" `
             -Update { param($Resource) $Resource.properties.disableLocalAuth = $LocalAuthDisabled }.GetNewClosure() `
             -Condition { param($Resource) ($Resource.properties.disableLocalAuth -eq $true) -eq $LocalAuthDisabled }.GetNewClosure() | Out-Null

@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
 Checks Disable-AzIotDpsLocalAuth and Enable-AzIotDpsLocalAuth on an existing DPS: the api-version
-check on the DPS's ARM host, the role grants and their probe before the write, the write and its
-read-back, idempotence, -WhatIf, and rollback.
+check on the DPS itself on its ARM host, the role grants and their probe before the write, the
+write and its read-back, idempotence, -WhatIf (switch and inherited), a declined confirmation, and
+rollback.
 
 .DESCRIPTION
 Provisions nothing and needs no credentials. `az` is replaced by a stub that records every call and
@@ -75,13 +76,11 @@ function global:az {
         '^role assignment create' { $global:Stub.RoleAssignments += "$(Opt '--assignee-object-id')|$(Opt '--assignee-principal-type')|$(Opt '--role')|$(Opt '--scope')"; return '' }
         '^rest ' {
             $Url = Opt '--url'
-            if ($Url -match '/subscriptions/[^/]+/providers/Microsoft\.Devices/provisioningServices\?') {
-                if ($global:Stub.ApiVersionMissing) {
-                    Write-Error -ErrorAction Continue "(NoRegisteredProviderFound) No registered resource provider found for API version."
-                    $global:LASTEXITCODE = 1
-                    return
-                }
-                return '{"value":[]}'
+            if ($Url -match '/subscriptions/[^/]+/providers/Microsoft\.Devices/provisioningServices\?') { throw "Subscription-wide DPS list: $Joined" }
+            if ($global:Stub.ApiVersionMissing) {
+                Write-Error -ErrorAction Continue "(NoRegisteredApiVersion) The api-version is not supported for the resource type."
+                $global:LASTEXITCODE = 1
+                return
             }
             if ((Opt '--method') -eq 'PUT') {
                 $Written = $Body | ConvertFrom-Json
@@ -101,7 +100,7 @@ function Assert([bool]$Condition, [string]$Message) { if (-not $Condition) { $Pr
 function Find-Calls([string]$Pattern) { @($Stub.Calls | ?{ $_.Line -match $Pattern }) }
 function Get-CallIndex([string]$Pattern) { $Call = @(Find-Calls $Pattern)[0]; if ($Call) { $Stub.Calls.IndexOf($Call) } else { -1 } }
 $PutPattern = "^rest --method PUT --url $([regex]::Escape("$ArmHost$DpsId"))\?api-version=2026-11-01 "
-$ApiCheckPattern = "^rest --method GET --url $([regex]::Escape($ArmHost))/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft\.Devices/provisioningServices\?api-version=2026-11-01 "
+$ApiCheckPattern = "^rest --method GET --url $([regex]::Escape("$ArmHost$DpsId"))\?api-version=2026-11-01 "
 $ProbePattern = '^iot dps enrollment-group list --dps-name stubdps --resource-group StubRg --auth-type login '
 
 # Keys on: grants and probes, then one write at 2026-11-01 on the regional host that keeps the rest of the DPS.
@@ -148,6 +147,18 @@ Assert ("$Thrown" -match 'api-version 2026-11-01 is not available' -and $Stub.Ro
 Reset-Stub
 $Result = Disable-AzIotDpsLocalAuth -ResourceGroup StubRg -DpsName stubdps -DataPlaneServicePrincipalIds pipeline-principal -WhatIf
 Assert ($Stub.RoleAssignments.Count -eq 0 -and @(Find-Calls '^rest --method PUT|^iot dps enrollment-group').Count -eq 0 -and $Result.LocalAuthDisabled -eq $false -and $Result.Changed -eq $false) "whatif: nothing may be granted or written."
+
+# WhatIf inherited from the calling script, without the switch: reads only.
+Reset-Stub
+$WhatIfPreference = $true
+$Result = Disable-AzIotDpsLocalAuth -ResourceGroup StubRg -DpsName stubdps -DataPlaneServicePrincipalIds pipeline-principal
+$WhatIfPreference = $false
+Assert ($Stub.RoleAssignments.Count -eq 0 -and @(Find-Calls '^rest --method PUT|^iot dps enrollment-group').Count -eq 0 -and $Result.Changed -eq $false) "inherited whatif: nothing may be granted or written."
+
+# Declined (-Confirm answered no): one decision covers grants and write, so neither happens.
+Reset-Stub
+$Result = & $Module { Set-DpsLocalAuthDisabled -ResourceGroup StubRg -DpsName stubdps -LocalAuthDisabled $true -DataPlaneServicePrincipalIds pipeline-principal -Apply $false }
+Assert ($Stub.RoleAssignments.Count -eq 0 -and @(Find-Calls '^rest --method PUT|^iot dps enrollment-group').Count -eq 0 -and $Result.LocalAuthDisabled -eq $false) "declined: nothing may be granted or written."
 
 # Rollback: keys back on, no grants.
 Reset-Stub -LocalAuthDisabled $true
