@@ -142,6 +142,20 @@ $Thrown = $null
 try { & $Module { Assert-AzArmApiVersionAvailable -SubscriptionId 's' -ResourceTypes @(@{ Type = 'Microsoft.DeviceRegistry/namespaces'; ApiVersion = '2099-01-01-preview' }) } } catch { $Thrown = $_.Exception.Message }
 Assert ($Stub.Calls.Count -eq 1 -and "$Thrown" -match '^Microsoft\.DeviceRegistry/namespaces api-version 2099-01-01-preview is not available' -and "$Thrown" -match 'InvalidResourceType') "api-version-missing: expected one call and a named error, got $($Stub.Calls.Count) call(s) and '$Thrown'."
 
+# A service request stops retrying when the next attempt would start past -Deadline, and no
+# attempt's timeout runs past it.
+Reset-Stub @()
+$Sent = & $Module {
+    $Timeouts = New-Object System.Collections.Generic.List[int]
+    function script:Send-ServiceHttpRequest([string]$Method, [string]$Uri, [Hashtable]$Headers, [string]$Content, [int]$TimeoutSec) {
+        $Timeouts.Add($TimeoutSec)
+        @{ Status = 503; Text = 'stub' }
+    }
+    $Response = Invoke-ServiceRestRequest -Method GET -Uri 'https://management.azure.com/x' -Authorization { 'Bearer stub' } -Deadline (Get-Date).AddSeconds(10)
+    @{ Status = $Response.Status; Timeouts = @($Timeouts) }
+}
+Assert ($Sent.Status -eq 503 -and $Sent.Timeouts.Count -eq 4 -and @($Sent.Timeouts | ?{ $_ -gt 10 }).Count -eq 0 -and ($Stub.Sleeps -join ',') -eq '2,4,8') "deadline: expected 4 attempts with timeouts <= 10 s and sleeps 2,4,8; got status $($Sent.Status), timeouts $($Sent.Timeouts -join ','), sleeps $($Stub.Sleeps -join ',')."
+
 if ($Problems.Count -gt 0) {
     $Problems | %{ Write-Host "FAIL: $_" }
     exit 1
