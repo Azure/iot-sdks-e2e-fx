@@ -155,8 +155,13 @@ does.
 
 ```powershell
 Remove-LeftoverAzureResourceGroups -Prefix <prefix>[, <prefix>...] [-MinimumAgeHours 3] `
-    [-Wait [-WaitTimeoutMinutes 60]] [-WhatIf]
+    [-Wait [-WaitTimeoutMinutes 60]] [-AdrNamespaceTimeoutMinutes 15] [-WhatIf]
 ```
+
+* Before queuing the deletions, it deletes the registry devices, certificate
+  policies and certificate authorities of the ADR namespaces in those groups,
+  waiting up to `-AdrNamespaceTimeoutMinutes`: a namespace with a certificate
+  authority refuses deletion, and so does its group.
 
 * Deletions are queued. With `-Wait`, it waits for them, prints the activity
   log error of each group that failed to delete, and throws if any group
