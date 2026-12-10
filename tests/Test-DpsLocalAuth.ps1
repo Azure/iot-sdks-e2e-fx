@@ -148,11 +148,12 @@ Reset-Stub
 $Result = Disable-AzIotDpsLocalAuth -ResourceGroup StubRg -DpsName stubdps -DataPlaneServicePrincipalIds pipeline-principal -WhatIf
 Assert ($Stub.RoleAssignments.Count -eq 0 -and @(Find-Calls '^rest --method PUT|^iot dps enrollment-group').Count -eq 0 -and $Result.LocalAuthDisabled -eq $false -and $Result.Changed -eq $false) "whatif: nothing may be granted or written."
 
-# WhatIf inherited from the calling script, without the switch: reads only.
+# WhatIf inherited from the session, without the switch: reads only. Module functions see the global
+# preference, not the calling script's.
 Reset-Stub
-$WhatIfPreference = $true
-$Result = Disable-AzIotDpsLocalAuth -ResourceGroup StubRg -DpsName stubdps -DataPlaneServicePrincipalIds pipeline-principal
-$WhatIfPreference = $false
+$global:WhatIfPreference = $true
+try { $Result = Disable-AzIotDpsLocalAuth -ResourceGroup StubRg -DpsName stubdps -DataPlaneServicePrincipalIds pipeline-principal }
+finally { $global:WhatIfPreference = $false }
 Assert ($Stub.RoleAssignments.Count -eq 0 -and @(Find-Calls '^rest --method PUT|^iot dps enrollment-group').Count -eq 0 -and $Result.Changed -eq $false) "inherited whatif: nothing may be granted or written."
 
 # Declined (-Confirm answered no): one decision covers grants and write, so neither happens.
