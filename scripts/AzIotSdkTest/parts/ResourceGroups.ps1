@@ -103,7 +103,10 @@ function Remove-LeftoverAzureResourceGroups {
     by Get-AzureResourceGroupNamePrefix, i.e. only the resource groups created by this framework's
     pipelines) and deletes those whose 'CreatedOn' tag shows they were created more than
     -MinimumAgeHours hours ago. Resource groups created within the last -MinimumAgeHours hours are
-    left untouched so that in-progress pipeline runs are never disturbed.
+    left untouched. An older group is also kept while the Azure DevOps run in its 'AzDevOpsRunUrl'
+    tag is still queued or running, up to -InFlightMaximumAgeHours: a run can wait for agents longer
+    than -MinimumAgeHours. This needs SYSTEM_ACCESSTOKEN; when the run cannot be checked, the group
+    is deleted by age alone.
 
     A resource group whose 'CreatedOn' tag is missing or unparseable has no knowable age. Such a
     group used to be skipped on every run, which meant nothing ever deleted it and it leaked
@@ -132,6 +135,9 @@ function Remove-LeftoverAzureResourceGroups {
     .PARAMETER MinimumAgeHours
     Minimum age, in hours, a resource group must have before it is eligible for deletion. Resource
     groups created this many hours ago or less are kept. Default is 3.
+
+    .PARAMETER InFlightMaximumAgeHours
+    Age, in hours, after which a group is deleted even though its run is still in flight. Default is 24.
 
     .PARAMETER UntaggedMinimumAgeHours
     How long, in hours, a resource group with no usable 'CreatedOn' tag is left alone after this
@@ -174,6 +180,7 @@ function Remove-LeftoverAzureResourceGroups {
         [string[]]$Prefix = @(Get-AzureResourceGroupNamePrefix),
         [int]$MinimumAgeHours = 3,
         [int]$UntaggedMinimumAgeHours = 24,
+        [int]$InFlightMaximumAgeHours = 24,
         [switch]$Wait,
         [int]$WaitTimeoutMinutes = 60,
         [int]$AdrNamespaceTimeoutMinutes = 15
@@ -182,11 +189,16 @@ function Remove-LeftoverAzureResourceGroups {
     $Now = (Get-Date).ToUniversalTime()
     $Cutoff = $Now.AddHours(-$MinimumAgeHours)
     $UntaggedCutoff = $Now.AddHours(-$UntaggedMinimumAgeHours)
+    $InFlightCutoff = $Now.AddHours(-$InFlightMaximumAgeHours)
+    $CanCheckRuns = -not [string]::IsNullOrWhiteSpace($env:SYSTEM_ACCESSTOKEN)
 
     Write-Host "Cleanup run (UTC)     : $($Now.ToString('o'))"
     Write-Host "Resource group prefix : '$($Prefix -join "', '")'"
     Write-Host "Minimum age to delete : $MinimumAgeHours hour(s) (delete when created at or before $($Cutoff.ToString('o')))"
     Write-Host "Untagged grace period : $UntaggedMinimumAgeHours hour(s) after this cleanup first observes the group"
+    if (-not $CanCheckRuns) {
+        Write-Warning "SYSTEM_ACCESSTOKEN is not set: runs still in flight cannot be detected, so groups are deleted by age alone."
+    }
 
     $RawJson = az group list --query "[].{name:name, id:id, createdOn:tags.CreatedOn, firstObservedOn:tags.$($script:FirstObservedTagName), permanent:tags.$($script:PermanentTagName), runUrl:tags.AzDevOpsRunUrl}" -o json --only-show-errors
     Stop-OnError -Step "List Azure resource groups" -Throw
@@ -277,6 +289,18 @@ function Remove-LeftoverAzureResourceGroups {
         }
 
         $RunUrl = if ([string]::IsNullOrWhiteSpace($Group.runUrl)) { "(unknown run)" } else { $Group.runUrl }
+
+        if ($CanCheckRuns -and -not [string]::IsNullOrWhiteSpace($Group.runUrl) -and $CreatedOn -ge $InFlightCutoff) {
+            $RunState = Get-AzureDevOpsRunState -RunUrl $Group.runUrl
+            if ($RunState -eq 'InFlight') {
+                Write-Host "SKIP   $Name : age $AgeHours h, but its run is still in flight ($RunUrl)."
+                $Skipped.Add($Name)
+                continue
+            }
+            if ($null -eq $RunState) {
+                Write-Warning "Could not tell whether the run of $Name is still in flight ($RunUrl); deleting it by age."
+            }
+        }
 
         if (-not $PSCmdlet.ShouldProcess($Name, "Delete resource group (age $AgeHours h; $RunUrl)")) {
             $Skipped.Add($Name)
@@ -510,6 +534,25 @@ function Remove-ArmResourcesTogether {
 
 
 # <[Azure DevOps]>
+
+function Get-AzureDevOpsRunState {
+    <#
+    .SYNOPSIS
+    Returns 'InFlight' or 'Finished' for the Azure DevOps run at -RunUrl (as returned by
+    Get-AzureDevOpsRunUrl), or $null when it cannot be told. A run that no longer exists is 'Finished'.
+    Authenticates with SYSTEM_ACCESSTOKEN.
+    #>
+    param([Parameter(Mandatory = $true)][string]$RunUrl)
+
+    if ($RunUrl -notmatch '^(?<Project>https://\S+?)/_build/results\?buildId=(?<BuildId>\d+)$') { return $null }
+    $Uri = "$($Matches.Project)/_apis/build/builds/$($Matches.BuildId)?api-version=7.1"
+    $Response = Invoke-ServiceRestRequest -Method GET -Uri $Uri -Authorization { "Bearer $env:SYSTEM_ACCESSTOKEN" } -MaxAttempts 3 -Deadline (Get-Date).AddMinutes(2)
+
+    if ($Response.Status -eq 404) { return 'Finished' }
+    if ($Response.Status -ne 200 -or $null -eq $Response.Json) { return $null }
+    if ($Response.Json.status -eq 'completed') { return 'Finished' }
+    return 'InFlight'
+}
 
 function Get-AzureDevOpsRunUrl {
     if ($env:SYSTEM_COLLECTIONURI -and $env:SYSTEM_TEAMPROJECT -and $env:BUILD_BUILDID) {

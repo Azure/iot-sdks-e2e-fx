@@ -152,9 +152,11 @@ Remove-AzIotStaleTestDevices -ResourceGroup <rg> -IotHubName <hub> -DpsName <dps
 any of the `-Prefix` values that are older than `-MinimumAgeHours`, as the scheduled
 [`steps-cleanup-leftover-resources.yaml`](../../vsts/templates/steps-cleanup-leftover-resources.yaml)
 does.
+A group is kept while the Azure DevOps run that created it is still queued or running,
+up to `-InFlightMaximumAgeHours`; checking the run needs `SYSTEM_ACCESSTOKEN`.
 
 ```powershell
-Remove-LeftoverAzureResourceGroups -Prefix <prefix>[, <prefix>...] [-MinimumAgeHours 3] `
+Remove-LeftoverAzureResourceGroups -Prefix <prefix>[, <prefix>...] [-MinimumAgeHours 3] [-InFlightMaximumAgeHours 24] `
     [-Wait [-WaitTimeoutMinutes 60]] [-AdrNamespaceTimeoutMinutes 15] [-WhatIf]
 ```
 
