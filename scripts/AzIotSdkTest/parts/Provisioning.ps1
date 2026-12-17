@@ -196,7 +196,7 @@ function New-AzIotTestEnvironment {
         }
     } else {
         Write-Host "Creating Azure IoT Hub ($IotHubName)."
-        $AzureIoTHub = Invoke-WithRetry -Step "Create Azure IoT Hub" -RetryOnPattern $script:IotTransientPattern -MaxAttempts 3 -Command {
+        $AzureIoTHub = Invoke-WithRetry -Step "Create Azure IoT Hub" -RetryOnPattern "$($script:IotTransientPattern)|$($script:IotHubNameHeldPattern)" -MaxAttempts 3 -Command {
             param($Attempt)
             if ($Attempt -gt 1) {
                 $Existing = Resolve-AzIotResourceAfterFailedCreate -Type hub -Name $IotHubName -ResourceGroup $ResourceGroup
@@ -836,13 +836,16 @@ function Resolve-AzIotResourceAfterFailedCreate {
 
     .DESCRIPTION
     A create that fails server-side (e.g. IH500019) can leave the resource behind, and the CLI's
-    name-availability check would then refuse the retry. Returns $null when nothing is left to reuse.
-    Throws if listing or deleting fails, so the caller's retry policy judges that error instead.
+    name-availability check would then refuse the retry. A resource still being created is waited
+    for, not deleted. Returns $null when nothing is left to reuse.
+    Throws if listing, reading or deleting fails, or if the resource is still being created after
+    -WaitMinutes, so the caller's retry policy judges that error instead.
     #>
     param(
         [Parameter(Mandatory = $true)][ValidateSet('hub', 'dps')][string]$Type,
         [Parameter(Mandatory = $true)][string]$Name,
-        [Parameter(Mandatory = $true)][string]$ResourceGroup
+        [Parameter(Mandatory = $true)][string]$ResourceGroup,
+        [int]$WaitMinutes = 15
     )
 
     # Parenthesized so Windows PowerShell 5.1, whose ConvertFrom-Json emits an array as one object, enumerates it.
@@ -852,6 +855,20 @@ function Resolve-AzIotResourceAfterFailedCreate {
     }
     if ($null -eq $Existing) {
         return $null
+    }
+
+    $CreatingStates = @('Activating', 'Transitioning')
+    $Deadline = (Get-Date).AddMinutes($WaitMinutes)
+    while ($CreatingStates -contains $Existing.properties.state) {
+        if ((Get-Date) -ge $Deadline) {
+            throw "$Type $Name is still in state '$($Existing.properties.state)' after $WaitMinutes minutes."
+        }
+        Write-Host "Waiting for $Type $Name, which the failed attempt left in state '$($Existing.properties.state)'."
+        Start-Sleep -Seconds 30
+        $Existing = az iot $Type show --name "$Name" --resource-group "$ResourceGroup" --only-show-errors | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not read $Type $Name."
+        }
     }
     if ($Existing.properties.state -eq 'Active') {
         Write-Host "Reusing $Type $Name, which the failed attempt left Active."

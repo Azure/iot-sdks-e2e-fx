@@ -69,6 +69,10 @@ $script:ArmTransientPattern = "$($script:ArmServerErrorPattern)|$($script:Connec
 # Server-side (5xx) and connection failures for IoT Hub and DPS: they name their 5xx IH5xxxxx, e.g.
 # "(500019) Internal Error ... errorcode: IH500019" from 'az iot dps create'.
 $script:IotTransientPattern = "\bIH5\d{5}\b|$($script:ArmServerErrorPattern)|$($script:ConnectionErrorPattern)"
+# 'az iot hub create' can re-send its request after a timeout; the hub the first request started
+# then holds the name, and the re-sent one fails with IH400004 "IotHub name '...' is not
+# available". Hub names here are unique per run, so the next attempt finds and reuses that hub.
+$script:IotHubNameHeldPattern = '\bIH400004\b'
 # A hub or DPS created with a system-assigned identity can be rejected while that identity's
 # credentials are still being issued (IH400097 "Unable to fetch credentials"). Re-PUTting succeeds.
 $script:IdentityTransientPattern = 'IH400097|Unable to fetch credentials'
