@@ -1,6 +1,6 @@
 parameters:
-  # Resource groups created this many hours ago or less are left untouched so that
-  # in-progress pipeline runs are never disturbed.
+  # Resource groups created this many hours ago or less are left untouched. Older ones are also
+  # kept while the run that created them is still queued or running (see the module).
   minimumAgeHours: 3
   # Resource group name prefix to match. Leave empty to use this framework's own prefix
   # (Get-AzureResourceGroupNamePrefix). Another repository reusing this template should pass
@@ -22,6 +22,9 @@ steps:
 
 - task: AzureCLI@2
   displayName: Clean up leftover Azure resource groups
+  env:
+    # Lets the cleanup ask Azure DevOps whether a group's run is still in flight.
+    SYSTEM_ACCESSTOKEN: $(System.AccessToken)
   inputs:
     azureSubscription: '${{ parameters.azureSubscription }}'
     scriptType: 'pscore'
