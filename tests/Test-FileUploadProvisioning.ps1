@@ -564,3 +564,5 @@ if ($Problems.Count -gt 0) {
     exit 1
 }
 Write-Host "OK: file upload with and without certificate management or local auth."
+# Run dot-sourced (GitHub's pwsh shell), the host would otherwise exit with the last scenario's code.
+exit 0
