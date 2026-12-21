@@ -56,7 +56,27 @@ try {
     $ZipPath = Join-Path $StagingRoot 'package.zip'
     $ZipUri = "https://github.com/Azure/iot-sdks-e2e-fx/archive/$Ref.zip"
 
-    Invoke-WebRequest -Uri $ZipUri -OutFile $ZipPath -UseBasicParsing
+    # github.com outages of ~10 minutes have failed whole pipelines here, so retry for ~15 minutes
+    # (delays 30, 60, 120, 240, 480 s). An HTTP 4xx other than 408/429 (e.g. a missing ref) will
+    # not improve and fails at once. The module is not loaded yet, so Invoke-WithRetry is not
+    # available.
+    $MaxAttempts = 6
+    $Delay = 30
+    for ($Attempt = 1; ; $Attempt++) {
+        try {
+            Invoke-WebRequest -Uri $ZipUri -OutFile $ZipPath -UseBasicParsing
+            break
+        } catch {
+            $Status = $null
+            if ($_.Exception.Response) { $Status = [int]$_.Exception.Response.StatusCode }
+            $IsPermanent = $Status -ge 400 -and $Status -lt 500 -and $Status -ne 408 -and $Status -ne 429
+            if ($IsPermanent -or $Attempt -ge $MaxAttempts) { throw }
+            Write-Warning "Downloading $ZipUri failed (attempt $Attempt of $MaxAttempts): $($_.Exception.Message). Retrying in $Delay seconds."
+            Start-Sleep -Seconds $Delay
+            $Delay *= 2
+        }
+    }
+
     Expand-Archive -Path $ZipPath -DestinationPath $StagingRoot -Force
 
     $Downloaded = Get-ChildItem -Path $StagingRoot -Recurse -Filter 'Import-Parts.ps1' |

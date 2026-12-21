@@ -11,8 +11,10 @@ function Install-AzureIotCliExtension {
 
     if ($null -eq $Extension) {
         Write-Host "Installing Azure IoT extension $($script:AzureIotCliExtensionVersion)."
-        az extension add --source $script:AzureIotCliExtensionSource --yes --only-show-errors | Out-Null
-        Stop-OnError -Step "Install Azure IoT extension"
+        # The wheel comes from a github.com release; retry for ~15 minutes to ride out an outage.
+        Invoke-WithRetry -Step "Install Azure IoT extension" -RetryOnPattern $script:ConnectionErrorPattern -MaxAttempts 6 -Command {
+            az extension add --source $script:AzureIotCliExtensionSource --yes --only-show-errors | Out-Null
+        }
     }
 
     # What actually ended up installed. When a provisioning command goes missing,

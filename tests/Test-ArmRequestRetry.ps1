@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
 Checks that the ARM helpers retry throttling (429), that the api-version check probes ARM itself,
-and that a timed-out ADR link is re-submitted once, with `az` stubbed.
+that a timed-out ADR link is re-submitted once, and that the az IoT extension install retries a
+refused connection, with `az` stubbed.
 
 .DESCRIPTION
 Provisions nothing and needs no credentials. `az` is replaced by a stub that answers each call with
@@ -86,6 +87,11 @@ Assert ($null -eq $Result -and $Stub.Calls.Count -eq 1) "rest-allow-failure: exp
 Reset-Stub @(@{ Error = 'ERROR: Too Many Requests' }, '"done"')
 $Result = & $Module { Invoke-WithRetry -Step 'throttled' -RetryOnPattern 'NeverMatches' -ThrowOnFailure -Command { az iot hub show --only-show-errors | ConvertFrom-Json } }
 Assert ($Result -eq 'done' -and $Stub.Calls.Count -eq 2) "with-retry: expected the second answer after 2 calls, got '$Result' after $($Stub.Calls.Count)."
+
+# The extension wheel comes from github.com, so a refused connection while installing it is retried.
+Reset-Stub @('[]', @{ Error = 'ERROR: Failed to establish a new connection: [WinError 10061]' }, '', '')
+& $Module { Install-AzureIotCliExtension } *> $null
+Assert (@($Stub.Calls | ?{ $_ -match '^extension add ' }).Count -eq 2 -and ($Stub.Sleeps -join ',') -eq '30') "extension-install: expected 2 installs after one 30 s wait, got $($Stub.Calls -join ' | ') and sleeps $($Stub.Sleeps -join ',')."
 
 # New-AzArmResource: a create still throttled after Invoke-AzRest's own retries is retried again,
 # then waited for and read back.
