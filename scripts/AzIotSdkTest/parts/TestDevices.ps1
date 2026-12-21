@@ -602,11 +602,12 @@ function Invoke-ServiceRestRequest {
     <#
     .SYNOPSIS
     Calls a service API, retrying network errors, 408, 429 and 5xx, and returns Status (0 for a
-    network error), Text, Json and Continuation (the x-ms-continuation header). Never throws on a
-    failed request, so callers can go on with the rest.
+    network error), Text, Bytes (the raw body), Json and Continuation (the x-ms-continuation
+    header). Never throws on a failed request, so callers can go on with the rest.
 
     .PARAMETER Authorization
-    Returns the Authorization header; called for each attempt, so a token can be renewed.
+    Returns the Authorization header; called for each attempt, so a token can be renewed. Omit it
+    for an anonymous request.
 
     .PARAMETER Deadline
     No attempt starts, waits or runs past it; the request then returns Status 0.
@@ -614,7 +615,7 @@ function Invoke-ServiceRestRequest {
     param(
         [Parameter(Mandatory = $true)][string]$Method,
         [Parameter(Mandatory = $true)][string]$Uri,
-        [Parameter(Mandatory = $true)][scriptblock]$Authorization,
+        [scriptblock]$Authorization,
         $Body = $null,
         [Hashtable]$Headers = @{},
         [int]$MaxAttempts = 6,
@@ -628,9 +629,9 @@ function Invoke-ServiceRestRequest {
     for ($Attempt = 1; ; $Attempt++) {
         $RemainingSeconds = ($Deadline - (Get-Date)).TotalSeconds
         if ($RemainingSeconds -lt 1) {
-            return [pscustomobject]@{ Status = 0; Text = 'Deadline reached.'; Json = $null; Continuation = $null }
+            return [pscustomobject]@{ Status = 0; Text = 'Deadline reached.'; Bytes = $null; Json = $null; Continuation = $null }
         }
-        $RequestHeaders['Authorization'] = & $Authorization
+        if ($Authorization) { $RequestHeaders['Authorization'] = & $Authorization }
         $Response = Send-ServiceHttpRequest -Method $Method -Uri $Uri -Headers $RequestHeaders -Content $Content `
             -TimeoutSec ([int][Math]::Min(100.0, [Math]::Ceiling($RemainingSeconds)))
         $Retriable = $Response.Status -eq 0 -or $Response.Status -in 408, 429 -or $Response.Status -ge 500
@@ -640,9 +641,10 @@ function Invoke-ServiceRestRequest {
             if (-not [string]::IsNullOrWhiteSpace($Response.Text)) {
                 try { $Json = ConvertFrom-Json -InputObject $Response.Text } catch { $Json = $null }
             }
-            return [pscustomobject]@{ Status = $Response.Status; Text = $Response.Text; Json = $Json; Continuation = $Response.Continuation }
+            return [pscustomobject]@{ Status = $Response.Status; Text = $Response.Text; Bytes = $Response.Bytes; Json = $Json; Continuation = $Response.Continuation }
         }
-        Write-Host "$Method $($Uri -replace '\?.*'): HTTP $($Response.Status); retrying in $DelaySeconds s."
+        $Reason = if ($Response.Status -eq 0) { $Response.Text } else { "HTTP $($Response.Status)" }
+        Write-Host "$Method $($Uri -replace '\?.*'): $Reason; retrying in $DelaySeconds s."
         Start-Sleep -Seconds $DelaySeconds
     }
 }
@@ -650,8 +652,8 @@ function Invoke-ServiceRestRequest {
 function Send-ServiceHttpRequest {
     <#
     .SYNOPSIS
-    One HTTP request: Status (0 for a network error), Text and Continuation. Works the same on
-    Windows PowerShell 5.1, which has no -SkipHttpErrorCheck.
+    One HTTP request: Status (0 for a network error or timeout), Text, Bytes and Continuation.
+    Works the same on Windows PowerShell 5.1, which has no -SkipHttpErrorCheck.
     #>
     param(
         [string]$Method,
@@ -662,6 +664,10 @@ function Send-ServiceHttpRequest {
     )
 
     $Request = @{ Method = $Method; Uri = $Uri; Headers = $Headers; UseBasicParsing = $true; TimeoutSec = $TimeoutSec }
+    # -TimeoutSec does not end a response whose body stalls; PowerShell 7.4+ can bound each read.
+    if ((Get-Command Invoke-WebRequest).Parameters.ContainsKey('OperationTimeoutSeconds')) {
+        $Request.OperationTimeoutSeconds = $TimeoutSec
+    }
     if ($Content) {
         $Request.Body = [Text.Encoding]::UTF8.GetBytes($Content)
         $Request.ContentType = 'application/json; charset=utf-8'
@@ -669,11 +675,13 @@ function Send-ServiceHttpRequest {
 
     $Status = 0
     $Text = $null
+    $Bytes = $null
     $ResponseHeaders = $null
     try {
         $Response = Invoke-WebRequest @Request
         $Status = [int]$Response.StatusCode
         $Text = if ($Response.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($Response.Content) } else { [string]$Response.Content }
+        $Bytes = $Response.RawContentStream.ToArray()
         $ResponseHeaders = $Response.Headers
     }
     catch {
@@ -692,5 +700,5 @@ function Send-ServiceHttpRequest {
             if ($Name -ieq 'x-ms-continuation') { $Continuation = [string](@($ResponseHeaders[$Name])[0]) }
         }
     }
-    return @{ Status = $Status; Text = $Text; Continuation = $Continuation }
+    return @{ Status = $Status; Text = $Text; Bytes = $Bytes; Continuation = $Continuation }
 }

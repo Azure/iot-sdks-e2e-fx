@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
 Checks that the ARM helpers retry throttling (429), that the api-version check probes ARM itself,
-that a timed-out ADR link is re-submitted once, and that the az IoT extension install retries a
-refused connection, with `az` stubbed.
+that a timed-out ADR link is re-submitted once, and that the az IoT extension wheel download retries
+a 503 and fails fast on a 404, with `az` stubbed.
 
 .DESCRIPTION
 Provisions nothing and needs no credentials. `az` is replaced by a stub that answers each call with
@@ -88,11 +88,6 @@ Reset-Stub @(@{ Error = 'ERROR: Too Many Requests' }, '"done"')
 $Result = & $Module { Invoke-WithRetry -Step 'throttled' -RetryOnPattern 'NeverMatches' -ThrowOnFailure -Command { az iot hub show --only-show-errors | ConvertFrom-Json } }
 Assert ($Result -eq 'done' -and $Stub.Calls.Count -eq 2) "with-retry: expected the second answer after 2 calls, got '$Result' after $($Stub.Calls.Count)."
 
-# The extension wheel comes from github.com, so a refused connection while installing it is retried.
-Reset-Stub @('[]', @{ Error = 'ERROR: Failed to establish a new connection: [WinError 10061]' }, '', '')
-& $Module { Install-AzureIotCliExtension } *> $null
-Assert (@($Stub.Calls | ?{ $_ -match '^extension add ' }).Count -eq 2 -and ($Stub.Sleeps -join ',') -eq '30') "extension-install: expected 2 installs after one 30 s wait, got $($Stub.Calls -join ' | ') and sleeps $($Stub.Sleeps -join ',')."
-
 # New-AzArmResource: a create still throttled after Invoke-AzRest's own retries is retried again,
 # then waited for and read back.
 Reset-Stub (@(1..4 | %{ @{ Error = $ThrottledIdentityOperation } }) + @('{"name":"ns"}', '{"properties":{"provisioningState":"Succeeded"}}', '{"name":"ns","id":"/ns"}'))
@@ -161,6 +156,33 @@ $Sent = & $Module {
     @{ Status = $Response.Status; Timeouts = @($Timeouts) }
 }
 Assert ($Sent.Status -eq 503 -and $Sent.Timeouts.Count -eq 4 -and @($Sent.Timeouts | ?{ $_ -gt 10 }).Count -eq 0 -and ($Stub.Sleeps -join ',') -eq '2,4,8') "deadline: expected 4 attempts with timeouts <= 10 s and sleeps 2,4,8; got status $($Sent.Status), timeouts $($Sent.Timeouts -join ','), sleeps $($Stub.Sleeps -join ',')."
+
+# The extension wheel is downloaded by the module, which retries a 503 and hands az the local file;
+# a 404 fails at once; az reports a pip failure only as "Pip failed", which is retried.
+function Install-ExtensionWithDownloads([object[]]$Downloads) {
+    & $Module {
+        param($Downloads)
+        $Queue = New-Object System.Collections.Generic.Queue[object]
+        foreach ($Download in $Downloads) { $Queue.Enqueue($Download) }
+        $Sends = New-Object System.Collections.Generic.List[string]
+        function Send-ServiceHttpRequest([string]$Method, [string]$Uri) { $Sends.Add($Uri); $Queue.Dequeue() }
+        function Stop-OnError([string]$Step) { if ($LASTEXITCODE -ne 0) { throw "stopped: $Step" } }
+        $Thrown = $null
+        try { Install-AzureIotCliExtension *> $null } catch { $Thrown = "$_" }
+        @{ Sends = $Sends.Count; Thrown = $Thrown }
+    } $Downloads
+}
+$Wheel = @{ Status = 200; Text = ''; Bytes = [byte[]](80, 75); Continuation = $null }
+Reset-Stub @('[]', '', '')
+$Run = Install-ExtensionWithDownloads @(@{ Status = 503; Text = 'Service Unavailable' }, $Wheel)
+$Adds = @($Stub.Calls | ?{ $_ -match '^extension add ' })
+Assert ($null -eq $Run.Thrown -and $Run.Sends -eq 2 -and $Adds.Count -eq 1 -and $Adds[0] -match '--source \S*[\\/]azure_iot-[^\\/ ]+-py3-none-any\.whl ' -and ($Stub.Sleeps -join ',') -eq '2') "extension-download-503: expected 2 downloads and 1 local install, got $($Run.Sends) download(s), '$($Run.Thrown)', $($Stub.Calls -join ' | '), sleeps $($Stub.Sleeps -join ',')."
+Reset-Stub @('[]', '', '')
+$Run = Install-ExtensionWithDownloads @(@{ Status = 404; Text = 'Not Found' }, $Wheel)
+Assert ("$($Run.Thrown)" -eq 'stopped: Download Azure IoT extension' -and $Run.Sends -eq 1 -and @($Stub.Calls | ?{ $_ -match '^extension add ' }).Count -eq 0 -and $Stub.Sleeps.Count -eq 0) "extension-download-404: expected one download and a stop, got $($Run.Sends) download(s), '$($Run.Thrown)', $($Stub.Calls -join ' | ')."
+Reset-Stub @('[]', @{ Error = 'ERROR: An error occurred. Pip failed with status code 1. Use --debug for more information.' }, '', '')
+$Run = Install-ExtensionWithDownloads @($Wheel)
+Assert ($null -eq $Run.Thrown -and @($Stub.Calls | ?{ $_ -match '^extension add ' }).Count -eq 2 -and ($Stub.Sleeps -join ',') -eq '30') "extension-pip-retry: expected 2 installs after one 30 s wait, got '$($Run.Thrown)', $($Stub.Calls -join ' | '), sleeps $($Stub.Sleeps -join ',')."
 
 if ($Problems.Count -gt 0) {
     $Problems | %{ Write-Host "FAIL: $_" }
