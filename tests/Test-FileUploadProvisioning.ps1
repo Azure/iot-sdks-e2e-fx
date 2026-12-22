@@ -177,6 +177,10 @@ if ($RunScenario) {
                     $Resource | Add-Member -Force id ([uri]$Url).AbsolutePath
                     if ($null -eq $Resource.properties) { $Resource | Add-Member -Force properties ([pscustomobject]@{}) }
                     $Resource.properties | Add-Member -Force provisioningState 'Succeeded'
+                    if ($global:StubState.HubActivationSeconds -and $Key -like '*/microsoft.devices/iothubs/*') {
+                        $Resource.properties.provisioningState = 'Activating'
+                        $global:StubState.HubActiveAtSeconds = $global:StubState.ClockOffsetSeconds + $global:StubState.HubActivationSeconds
+                    }
                     $Resource.properties | Add-Member -Force idScope '0ne00000000'
                     $Resource.properties | Add-Member -Force eventHubEndpoints ([pscustomobject]@{ events = [pscustomobject]@{ path = 'hub'; partitionCount = 4 } })
                     if ($Resource.identity) { $Resource.identity | Add-Member -Force principalId ([guid]::NewGuid().ToString()) }
@@ -184,6 +188,10 @@ if ($RunScenario) {
                     return ($Resource | ConvertTo-Json -Depth 20)
                 }
                 if ($global:StubState.Resources.ContainsKey($Key)) {
+                    $Properties = $global:StubState.Resources[$Key].properties
+                    if ($Properties.provisioningState -eq 'Activating' -and $global:StubState.ClockOffsetSeconds -ge $global:StubState.HubActiveAtSeconds) {
+                        $Properties.provisioningState = 'Succeeded'
+                    }
                     # The hub returns storage connection strings with the key masked.
                     return (($global:StubState.Resources[$Key] | ConvertTo-Json -Depth 20) -replace 'AccountKey=[^;"]*', 'AccountKey=****')
                 }
@@ -286,6 +294,8 @@ if ($RunScenario) {
     $env:AZ_IOT_ENABLE_CERT_MGMT = if ($RunScenario -like 'cert-mgmt*') { 'true' } else { 'false' }
     $global:StubState.LinkChange = if ($RunScenario -like 'cert-mgmt-link-*') { $RunScenario -replace '^cert-mgmt-link-', '' } else { $null }
     $global:StubState.AdrNamespaceFailures = if ($RunScenario -eq 'cert-mgmt-adr-namespace-transient') { 1 } else { 0 }
+    # Seconds of the fake clock a created hub stays Activating; 0: Succeeded at once.
+    $global:StubState.HubActivationSeconds = if ($RunScenario -eq 'cert-mgmt-hub-slow-activation') { 1800 } else { 0 }
     $global:StubState.DpsIdentityFailures = if ($RunScenario -eq 'cert-mgmt-dps-identity-transient') { 1 } else { 0 }
     # Queued failures of the file upload 'az iot hub update'; Thrown as under Windows PowerShell 5.1.
     $global:StubState.HubUpdateFailures = @(switch ($RunScenario) {
@@ -449,6 +459,11 @@ try {
         $Run = Invoke-Scenario "cert-mgmt-link-$Change"
         Assert ($Run.ExitCode -ne 0 -and $Run.Output -match 'lost its file upload settings') "cert-mgmt-link-$($Change): provisioning should fail on the read-back (exit $($Run.ExitCode))."
     }
+
+    # A hub that stays Activating past 20 minutes is waited for, not abandoned.
+    $Run = Invoke-Scenario 'cert-mgmt-hub-slow-activation'
+    $HubReads = @($Run.Calls | ?{ ($_.argv -join ' ') -match '^rest --method GET .*/IotHubs/stubhub\?' }).Count
+    Assert ($Run.ExitCode -eq 0 -and $HubReads -gt 180) "cert-mgmt-hub-slow-activation: expected success after the hub was Activating for 1800 s (exit $($Run.ExitCode), $HubReads hub reads)."
 
     # A DPS create rejected while its identity is being issued is retried.
     $Run = Invoke-Scenario 'cert-mgmt-dps-identity-transient'
