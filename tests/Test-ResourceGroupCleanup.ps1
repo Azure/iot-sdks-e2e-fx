@@ -167,12 +167,14 @@ Assert (($Order -join ',') -eq 'DELETE d1,group delete --name ci-old') "after an
 # Updating an existing permanent group without -Permanent must keep the tag: the update replaces every tag.
 $global:ExistingGroupTags = @{ AzIotSdkTestPermanent = 'true'; CreatedOn = $Old }
 $global:PatchedTags = $null
+# The pinned extension is reported as installed, so no download is attempted.
+$global:PinnedExtensionVersion = & (Get-Module AzIotSdkTest) { $script:AzureIotCliExtensionVersion }
 function global:az {
     $Joined = @($args | %{ "$_" }) -join ' '
     $global:LASTEXITCODE = 0
     switch -Regex ($Joined) {
         '^account show' { return '{"id":"00000000-0000-0000-0000-000000000000","user":{"name":"stub@contoso.com"}}' }
-        '^extension list' { return '[{"name":"azure-iot","version":"0.30.0"}]' }
+        '^extension list' { return (ConvertTo-Json -InputObject @(@{ name = 'azure-iot'; version = $global:PinnedExtensionVersion })) }
         '^group exists' { return 'true' }
         '^group show' { return (ConvertTo-Json -Depth 3 -InputObject @{ id = '/rg/pinned'; tags = $global:ExistingGroupTags }) }
         '^rest --method PATCH' {
