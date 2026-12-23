@@ -188,7 +188,8 @@ function New-AzIotTestEnvironment {
 
         Write-Host "Creating Azure IoT Hub ($IotHubName, with certificate management support)."
         $IotHubUrl = "https://management.azure.com/subscriptions/$AzureSubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Devices/IotHubs/$($IotHubName)?api-version=$($script:IotHubApiVersion)"
-        $AzureIoTHub = New-AzArmResource -Url $IotHubUrl -Step "IoT Hub ($IotHubName)" -Body @{
+        # Creation has taken over 20 minutes in some regions.
+        $AzureIoTHub = New-AzArmResource -Url $IotHubUrl -Step "IoT Hub ($IotHubName)" -TimeoutSeconds 2400 -Body @{
             location = $AzureLocation
             sku = @{ name = "S1"; capacity = $IotHubUnits }
             identity = @{ type = "SystemAssigned" }
