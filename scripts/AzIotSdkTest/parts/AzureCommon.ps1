@@ -470,7 +470,7 @@ function Assert-AzArmApiVersionAvailable {
     Fails unless ARM serves each resource type at the api-version this module calls it with.
 
     .DESCRIPTION
-    Probed with a GET of the type's subscription-wide list, not read from 'az provider show': the
+    Probed with a GET of the type's subscription-wide list (of ResourceId, when given), not read from 'az provider show': the
     provider manifest omits preview api-versions ARM still serves (Microsoft.DeviceRegistry/namespaces
     lists 2026-04-01 and 2025-10-01, and ARM serves 2026-11-02-preview too). Run before anything is
     created, so an unavailable version -- a preview the subscription is not enabled for, an
@@ -480,7 +480,8 @@ function Assert-AzArmApiVersionAvailable {
     Subscription to probe.
     .PARAMETER ResourceTypes
     One hashtable per type: Type (e.g. 'Microsoft.Devices/IotHubs'), ApiVersion, and ArmHost, the host
-    the module calls the type through (default https://management.azure.com).
+    the module calls the type through (default https://management.azure.com); optionally ResourceId, an
+    existing resource of the type to probe instead, for callers allowed on that resource only.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$SubscriptionId,
@@ -489,10 +490,11 @@ function Assert-AzArmApiVersionAvailable {
 
     foreach ($ResourceType in $ResourceTypes) {
         $ArmHost = if ($ResourceType.ArmHost) { $ResourceType.ArmHost } else { "https://management.azure.com" }
-        $Url = "$ArmHost/subscriptions/$SubscriptionId/providers/$($ResourceType.Type)?api-version=$($ResourceType.ApiVersion)"
+        $Path = if ($ResourceType.ResourceId) { $ResourceType.ResourceId } else { "/subscriptions/$SubscriptionId/providers/$($ResourceType.Type)" }
+        $Url = "$ArmHost$($Path)?api-version=$($ResourceType.ApiVersion)"
         Write-Host "Checking that ARM serves $($ResourceType.Type) at api-version $($ResourceType.ApiVersion)."
         try {
-            Invoke-WithRetry -Step "List $($ResourceType.Type)" -ThrowOnFailure -RetryOnPattern $script:ArmTransientPattern `
+            Invoke-WithRetry -Step "Get $Path" -ThrowOnFailure -RetryOnPattern $script:ArmTransientPattern `
                 -MaxAttempts 3 -InitialDelaySeconds 10 -Command {
                 Invoke-AzRest -Url $Url
             } | Out-Null

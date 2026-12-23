@@ -22,6 +22,7 @@ $ModuleParts = @(
     'Crypto.ps1'             # Keys, CSRs, certificates, PEM
     'Models.ps1'             # Classes describing a provisioned test environment
     'Dps.ps1'                # DPS enrollment helpers
+    'DpsLocalAuth.ps1'       # Disable-/Enable-AzIotDpsLocalAuth
     'SharedEnrollmentGroups.ps1' # Add-AzIotSharedEnrollmentGroups
     'TestDevices.ps1'        # Remove-AzIotStaleTestDevices
     'ResourceGroups.ps1'     # Resource group naming and leftover cleanup
@@ -48,6 +49,8 @@ Export-ModuleMember -Function New-AzIotMqttv5TestEnvironment
 Export-ModuleMember -Function Add-AzIotEventHubTelemetryRoute
 Export-ModuleMember -Function Add-AzIotSharedEnrollmentGroups
 Export-ModuleMember -Function Remove-AzIotStaleTestDevices
+Export-ModuleMember -Function Disable-AzIotDpsLocalAuth
+Export-ModuleMember -Function Enable-AzIotDpsLocalAuth
 Export-ModuleMember -Function Get-AzIotTestEnvironment
 Export-ModuleMember -Function ConvertFrom-JsonToTestEnvironmentInfo
 Export-ModuleMember -Function New-AzIotCSDKE2ETestConfig

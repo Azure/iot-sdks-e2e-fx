@@ -3,7 +3,8 @@
 Drives the provision-e2e-resources action script and New-AzIotTestEnvironment with `az` stubbed, and
 checks how file upload is configured with and without certificate management, and that a hub or
 DPS create failing server-side (5xx) is retried after its leftover is reused or deleted, while a
-client-side (4xx) failure is not retried. Also checks that -DisableLocalAuth creates the hub without
+client-side (4xx) failure is not retried, except a hub name still held (IH400004); a leftover still
+being created is waited for, not deleted. Also checks that -DisableLocalAuth creates the hub without
 local auth and moves its DPS link and device management to Entra ID.
 
 .DESCRIPTION
@@ -62,12 +63,23 @@ if ($RunScenario) {
         Log = Join-Path $StateDir "$RunScenario.jsonl"
         Resources = @{}
         Linked = $false
+        ClockOffsetSeconds = 0
     }
 
     function global:Get-StubKey([string]$Url) { ([uri]$Url).AbsolutePath.ToLowerInvariant() }
 
     function global:Get-StubHubKey {
         @($global:StubState.Resources.Keys | ?{ $_ -like '*/microsoft.devices/iothubs/*' })[0]
+    }
+
+    # Adds the hub 'az iot hub create' makes, and returns it.
+    function global:New-StubHub([string]$Name, [string]$ResourceGroup) {
+        $Key = "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/$($ResourceGroup.ToLowerInvariant())/providers/microsoft.devices/iothubs/$($Name.ToLowerInvariant())"
+        $global:StubState.Resources[$Key] = [pscustomobject]@{
+            id = $Key; name = $Name; sku = [pscustomobject]@{ name = 'S1' }
+            properties = [pscustomobject]@{ hostName = "$Name.azure-devices.net"; eventHubEndpoints = [pscustomobject]@{ events = [pscustomobject]@{ path = 'hub'; partitionCount = 4 } } }
+        }
+        return $global:StubState.Resources[$Key]
     }
 
     function global:az {
@@ -97,11 +109,18 @@ if ($RunScenario) {
                     $Failure = $Failures[0]
                     $global:StubState.CreateFailures[$Type] = @($Failures | Select-Object -Skip 1)
                     if ($Failure.Leaves) {
-                        $global:StubState.Leftovers[$Type][(Opt '--name')] = [pscustomobject]@{
-                            name = (Opt '--name')
-                            properties = [pscustomobject]@{ state = $Failure.Leaves; idScope = '0ne00000000'
-                                deviceProvisioningHostName = 'global.azure-devices-provisioning.net'; serviceOperationsHostName = 'dps.azure-devices-provisioning.net' }
+                        if ($Type -eq 'hub') {
+                            $Leftover = New-StubHub (Opt '--name') (Opt '--resource-group')
+                            $Leftover.properties | Add-Member state $Failure.Leaves
+                        } else {
+                            $Leftover = [pscustomobject]@{
+                                name = (Opt '--name')
+                                properties = [pscustomobject]@{ state = $Failure.Leaves; idScope = '0ne00000000'
+                                    deviceProvisioningHostName = 'global.azure-devices-provisioning.net'; serviceOperationsHostName = 'dps.azure-devices-provisioning.net' }
+                            }
                         }
+                        $global:StubState.Leftovers[$Type][(Opt '--name')] = $Leftover
+                        $global:StubState.LeftoverStates[$Type] = @($Failure.Becomes | ?{ $_ })
                     }
                     $global:LASTEXITCODE = 1
                     # Thrown is how Windows PowerShell 5.1 under 'Stop' delivers redirected stderr.
@@ -111,7 +130,24 @@ if ($RunScenario) {
                 }
             }
             '^iot (hub|dps) list' { return (ConvertTo-Json -Depth 20 -InputObject @($global:StubState.Leftovers[$Matches[1]].Values)) }
-            '^iot (hub|dps) delete' { $global:StubState.Leftovers[$Matches[1]].Remove((Opt '--name')); return '' }
+            '^iot (hub|dps) show' {
+                # A leftover takes its next queued state on each read.
+                $Type = $Matches[1]
+                $Leftover = $global:StubState.Leftovers[$Type][(Opt '--name')]
+                if ($null -eq $Leftover) { return '' }
+                $States = $global:StubState.LeftoverStates[$Type]
+                if ($States.Count -gt 0) {
+                    $Leftover.properties.state = $States[0]
+                    $global:StubState.LeftoverStates[$Type] = @($States | Select-Object -Skip 1)
+                }
+                return ($Leftover | ConvertTo-Json -Depth 20)
+            }
+            '^iot (hub|dps) delete' {
+                $Leftover = $global:StubState.Leftovers[$Matches[1]][(Opt '--name')]
+                if ($Leftover.id) { $global:StubState.Resources.Remove($Leftover.id) }
+                $global:StubState.Leftovers[$Matches[1]].Remove((Opt '--name'))
+                return ''
+            }
             '^account show' { return '{"id":"00000000-0000-0000-0000-000000000000","user":{"name":"stub","type":"servicePrincipal"}}' }
             '^account get-access-token' { return "e30.$([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{"oid":"caller-oid"}')).TrimEnd('=')).sig" }
             '^extension list' { if ($Joined -match 'table') { return 'azure-iot 0.30.0b2' } return '[{"name":"azure-iot","version":"0.30.0b2"}]' }
@@ -141,6 +177,10 @@ if ($RunScenario) {
                     $Resource | Add-Member -Force id ([uri]$Url).AbsolutePath
                     if ($null -eq $Resource.properties) { $Resource | Add-Member -Force properties ([pscustomobject]@{}) }
                     $Resource.properties | Add-Member -Force provisioningState 'Succeeded'
+                    if ($global:StubState.HubActivationSeconds -and $Key -like '*/microsoft.devices/iothubs/*') {
+                        $Resource.properties.provisioningState = 'Activating'
+                        $global:StubState.HubActiveAtSeconds = $global:StubState.ClockOffsetSeconds + $global:StubState.HubActivationSeconds
+                    }
                     $Resource.properties | Add-Member -Force idScope '0ne00000000'
                     $Resource.properties | Add-Member -Force eventHubEndpoints ([pscustomobject]@{ events = [pscustomobject]@{ path = 'hub'; partitionCount = 4 } })
                     if ($Resource.identity) { $Resource.identity | Add-Member -Force principalId ([guid]::NewGuid().ToString()) }
@@ -148,20 +188,16 @@ if ($RunScenario) {
                     return ($Resource | ConvertTo-Json -Depth 20)
                 }
                 if ($global:StubState.Resources.ContainsKey($Key)) {
+                    $Properties = $global:StubState.Resources[$Key].properties
+                    if ($Properties.provisioningState -eq 'Activating' -and $global:StubState.ClockOffsetSeconds -ge $global:StubState.HubActiveAtSeconds) {
+                        $Properties.provisioningState = 'Succeeded'
+                    }
                     # The hub returns storage connection strings with the key masked.
                     return (($global:StubState.Resources[$Key] | ConvertTo-Json -Depth 20) -replace 'AccountKey=[^;"]*', 'AccountKey=****')
                 }
                 return '{"properties":{"provisioningState":"Succeeded"}}'
             }
-            '^iot hub create' {
-                $Name = Opt '--name'
-                $Key = "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/$((Opt '--resource-group').ToLowerInvariant())/providers/microsoft.devices/iothubs/$($Name.ToLowerInvariant())"
-                $global:StubState.Resources[$Key] = [pscustomobject]@{
-                    id = $Key; sku = [pscustomobject]@{ name = 'S1' }
-                    properties = [pscustomobject]@{ hostName = "$Name.azure-devices.net"; eventHubEndpoints = [pscustomobject]@{ events = [pscustomobject]@{ path = 'hub'; partitionCount = 4 } } }
-                }
-                return ($global:StubState.Resources[$Key] | ConvertTo-Json -Depth 20)
-            }
+            '^iot hub create' { return (New-StubHub (Opt '--name') (Opt '--resource-group') | ConvertTo-Json -Depth 20) }
             '^iot hub update' {
                 if ((Opt '--fc') -and $global:StubState.HubUpdateFailures.Count -gt 0) {
                     $Failure = $global:StubState.HubUpdateFailures[0]
@@ -223,7 +259,12 @@ if ($RunScenario) {
     # what puts properties.deviceRegistry on it.
     & $Module {
         param([string]$Scenario)
-        function script:Start-Sleep { }
+        # A clock that Start-Sleep advances, so deadlines expire without waiting.
+        function script:Start-Sleep { param([int]$Seconds) $global:StubState.ClockOffsetSeconds += $Seconds }
+        function script:Get-Date {
+            $Now = Microsoft.PowerShell.Utility\Get-Date @args
+            if ($Now -is [datetime]) { $Now.AddSeconds($global:StubState.ClockOffsetSeconds) } else { $Now }
+        }
         function script:Install-AzureIotCliExtension { }
         function script:Wait-AzRoleAssignment { }
         if ($Scenario -ne 'cert-mgmt-adr-namespace-transient') {
@@ -253,6 +294,8 @@ if ($RunScenario) {
     $env:AZ_IOT_ENABLE_CERT_MGMT = if ($RunScenario -like 'cert-mgmt*') { 'true' } else { 'false' }
     $global:StubState.LinkChange = if ($RunScenario -like 'cert-mgmt-link-*') { $RunScenario -replace '^cert-mgmt-link-', '' } else { $null }
     $global:StubState.AdrNamespaceFailures = if ($RunScenario -eq 'cert-mgmt-adr-namespace-transient') { 1 } else { 0 }
+    # Seconds of the fake clock a created hub stays Activating; 0: Succeeded at once.
+    $global:StubState.HubActivationSeconds = if ($RunScenario -eq 'cert-mgmt-hub-slow-activation') { 1800 } else { 0 }
     $global:StubState.DpsIdentityFailures = if ($RunScenario -eq 'cert-mgmt-dps-identity-transient') { 1 } else { 0 }
     # Queued failures of the file upload 'az iot hub update'; Thrown as under Windows PowerShell 5.1.
     $global:StubState.HubUpdateFailures = @(switch ($RunScenario) {
@@ -263,8 +306,10 @@ if ($RunScenario) {
     # 'container' and/or 'account' (show-connection-string) are throttled once.
     $global:StubState.StorageKeyReadsThrottled = if ($RunScenario -eq 'no-cert-mgmt-storage-key-reads-throttled') { @('container', 'account') } else { @() }
     # Queued failures of 'az iot <hub|dps> create': Code is the IoT error code, Leaves the state of the
-    # resource the failed create leaves behind (nothing when unset).
+    # resource the failed create leaves behind (nothing when unset), and Becomes the states successive
+    # 'az iot <hub|dps> show' calls then report.
     $global:StubState.Leftovers = @{ hub = @{}; dps = @{} }
+    $global:StubState.LeftoverStates = @{ hub = @(); dps = @() }
     $global:StubState.CreateFailures = switch ($RunScenario) {
         'no-cert-mgmt-dps-server-error' { @{ hub = @(); dps = @(@{ Code = '500019'; Leaves = 'ActivationFailed' }, @{ Code = '500019'; Leaves = 'ActivationFailed' }) } }
         'no-cert-mgmt-dps-server-error-left-active' { @{ hub = @(); dps = @(@{ Code = '500019'; Leaves = 'Active' }) } }
@@ -273,6 +318,9 @@ if ($RunScenario) {
         'no-cert-mgmt-dps-client-error-thrown' { @{ hub = @(); dps = @(@{ Code = '400016'; Thrown = $true }) } }
         'no-cert-mgmt-hub-server-error' { @{ hub = @(@{ Code = '500001'; Leaves = 'ActivationFailed' }); dps = @() } }
         'no-cert-mgmt-hub-server-error-thrown' { @{ hub = @(@{ Code = '500001'; Thrown = $true }); dps = @() } }
+        'no-cert-mgmt-hub-name-held' { @{ hub = @(@{ Code = '400004' }); dps = @() } }
+        'no-cert-mgmt-hub-name-held-left-activating' { @{ hub = @(@{ Code = '400004'; Leaves = 'Activating'; Becomes = @('Transitioning', 'Active') }); dps = @() } }
+        'no-cert-mgmt-hub-name-held-stuck-activating' { @{ hub = @(@{ Code = '400004'; Leaves = 'Activating' }); dps = @() } }
         default { @{ hub = @(); dps = @() } }
     }
     $env:AZ_IOT_ENABLE_FILE_UPLOAD = 'true'
@@ -412,6 +460,11 @@ try {
         Assert ($Run.ExitCode -ne 0 -and $Run.Output -match 'lost its file upload settings') "cert-mgmt-link-$($Change): provisioning should fail on the read-back (exit $($Run.ExitCode))."
     }
 
+    # A hub that stays Activating past 20 minutes is waited for, not abandoned.
+    $Run = Invoke-Scenario 'cert-mgmt-hub-slow-activation'
+    $HubReads = @($Run.Calls | ?{ ($_.argv -join ' ') -match '^rest --method GET .*/IotHubs/stubhub\?' }).Count
+    Assert ($Run.ExitCode -eq 0 -and $HubReads -gt 180) "cert-mgmt-hub-slow-activation: expected success after the hub was Activating for 1800 s (exit $($Run.ExitCode), $HubReads hub reads)."
+
     # A DPS create rejected while its identity is being issued is retried.
     $Run = Invoke-Scenario 'cert-mgmt-dps-identity-transient'
     $DpsPuts = @($Run.Calls | ?{ ($_.argv -join ' ') -match '^rest --method PUT .*/provisioningServices/stubdps\?' }).Count
@@ -492,7 +545,9 @@ try {
     }
 
     # A server-side (5xx) create failure is retried, first reusing an Active leftover or deleting any
-    # other; a client-side (4xx) one fails at once. Calls are listed in order, e.g. 'create list delete'.
+    # other; a client-side (4xx) one fails at once, except a hub name still held (IH400004), likely by
+    # the failed request itself. A leftover still being created is waited for, up to 15 minutes, and
+    # never deleted. Calls are listed in order, e.g. 'create list delete'.
     $RetryCases = @(
         @{ Name = 'no-cert-mgmt-dps-server-error';             Type = 'dps'; Succeeds = $true;  Calls = 'create list delete create list delete create' }
         @{ Name = 'no-cert-mgmt-dps-server-error-left-active'; Type = 'dps'; Succeeds = $true;  Calls = 'create list' }
@@ -501,12 +556,17 @@ try {
         @{ Name = 'no-cert-mgmt-dps-client-error-thrown';      Type = 'dps'; Succeeds = $false; Calls = 'create' }
         @{ Name = 'no-cert-mgmt-hub-server-error';             Type = 'hub'; Succeeds = $true;  Calls = 'create list delete create' }
         @{ Name = 'no-cert-mgmt-hub-server-error-thrown';      Type = 'hub'; Succeeds = $true;  Calls = 'create list create' }
+        @{ Name = 'no-cert-mgmt-hub-name-held';                Type = 'hub'; Succeeds = $true;  Calls = 'create list create' }
+        @{ Name = 'no-cert-mgmt-hub-name-held-left-activating'; Type = 'hub'; Succeeds = $true; Calls = 'create list show show' }
+        # 30 reads, 30 seconds apart, then the wait gives up.
+        @{ Name = 'no-cert-mgmt-hub-name-held-stuck-activating'; Type = 'hub'; Succeeds = $false; Calls = "create list $(@('show') * 30 -join ' ')"; Output = "still in state 'Activating' after 15 minutes" }
     )
     foreach ($Case in $RetryCases) {
         $Run = Invoke-Scenario $Case.Name
-        $Calls = @($Run.Calls | %{ $_.argv -join ' ' } | ?{ $_ -match "^iot $($Case.Type) (create|list|delete) " } | %{ $_.Split(' ')[2] }) -join ' '
+        $Calls = @($Run.Calls | %{ $_.argv -join ' ' } | ?{ $_ -match "^iot $($Case.Type) (create|list|delete|show) " -and $_ -notmatch '--query' } | %{ $_.Split(' ')[2] }) -join ' '
         Assert ($Calls -eq $Case.Calls) "$($Case.Name): 'az iot $($Case.Type)' calls are '$Calls', expected '$($Case.Calls)'."
         Assert (($Run.ExitCode -eq 0) -eq $Case.Succeeds) "$($Case.Name): provisioning exited $($Run.ExitCode)."
+        if ($Case.Output) { Assert ($Run.Output -match [regex]::Escape($Case.Output)) "$($Case.Name): output lacks `"$($Case.Output)`"." }
         if ($Case.Succeeds) { Assert-FileUploadState $Run }
     }
 }
@@ -519,3 +579,5 @@ if ($Problems.Count -gt 0) {
     exit 1
 }
 Write-Host "OK: file upload with and without certificate management or local auth."
+# Run dot-sourced (GitHub's pwsh shell), the host would otherwise exit with the last scenario's code.
+exit 0

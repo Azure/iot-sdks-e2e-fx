@@ -41,6 +41,8 @@ $ExpectedExports = @(
     'Add-AzIotSharedEnrollmentGroups'
     'ConvertFrom-JsonToTestEnvironmentInfo'
     'Debug-PSScript'
+    'Disable-AzIotDpsLocalAuth'
+    'Enable-AzIotDpsLocalAuth'
     'Get-AzIotTestEnvironment'
     'Get-AzureResourceGroupNamePrefix'
     'Invoke-Script'
