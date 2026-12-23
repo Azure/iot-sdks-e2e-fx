@@ -57,6 +57,72 @@ Remove-LeftoverAzureResourceGroups -Prefix 'ci-old', 'other-' | Out-Null
 $Deleted = @($Calls | ?{ $_ -match '^group delete --name (\S+)' } | %{ ($_ -split ' ')[3] } | Sort-Object)
 Assert (($Deleted -join ',') -eq 'ci-old,other-old') "with two prefixes, deleted '$($Deleted -join ',')', expected 'ci-old,other-old'."
 
+# A group older than -MinimumAgeHours is kept while the Azure DevOps run in its 'AzDevOpsRunUrl' tag
+# is still queued or running (a run can wait for agents longer than that), unless it is older than
+# -InFlightMaximumAgeHours. A finished or deleted run, or one that cannot be checked, does not keep it.
+$Run = 'https://dev.azure.com/org/project/_build/results?buildId='
+$FiveHoursAgo = (Get-Date).ToUniversalTime().AddHours(-5).ToString('o')
+$global:RunGroups = @(
+    @{ name = 'run-running'; id = '/rg/run-running'; createdOn = $FiveHoursAgo; runUrl = "${Run}1" },
+    @{ name = 'run-queued'; id = '/rg/run-queued'; createdOn = $FiveHoursAgo; runUrl = "${Run}2" },
+    @{ name = 'run-completed'; id = '/rg/run-completed'; createdOn = $FiveHoursAgo; runUrl = "${Run}3" },
+    @{ name = 'run-deleted'; id = '/rg/run-deleted'; createdOn = $FiveHoursAgo; runUrl = "${Run}4" },
+    @{ name = 'run-unreadable'; id = '/rg/run-unreadable'; createdOn = $FiveHoursAgo; runUrl = "${Run}5" },
+    @{ name = 'run-running-too-old'; id = '/rg/run-running-too-old'; createdOn = $Old; runUrl = "${Run}6" },
+    # The token is only sent to this job's collection, and a project name may contain a space.
+    @{ name = 'run-space'; id = '/rg/run-space'; createdOn = $FiveHoursAgo; runUrl = 'https://dev.azure.com/org/SDK Tests/_build/results?buildId=7' },
+    @{ name = 'run-other-host'; id = '/rg/run-other-host'; createdOn = $FiveHoursAgo; runUrl = 'https://collector.example/org/project/_build/results?buildId=1' },
+    @{ name = 'run-other-org'; id = '/rg/run-other-org'; createdOn = $FiveHoursAgo; runUrl = 'https://dev.azure.com/orgx/project/_build/results?buildId=1' }
+)
+function global:az {
+    $Joined = @($args | %{ "$_" }) -join ' '
+    $global:Calls.Add($Joined)
+    $global:LASTEXITCODE = 0
+    if ($Joined -match '^group list') { return (ConvertTo-Json -Depth 3 -InputObject $global:RunGroups) }
+    return ''
+}
+& (Get-Module AzIotSdkTest) {
+    function script:Send-ServiceHttpRequest([string]$Method, [string]$Uri, [Hashtable]$Headers) {
+        $global:Calls.Add("$Method $Uri $($Headers['Authorization'])")
+        switch -Regex ($Uri) {
+            '/builds/1\?' { return @{ Status = 200; Text = '{"status":"inProgress"}' } }
+            '/builds/2\?' { return @{ Status = 200; Text = '{"status":"notStarted"}' } }
+            '/builds/3\?' { return @{ Status = 200; Text = '{"status":"completed"}' } }
+            '/builds/4\?' { return @{ Status = 404; Text = '' } }
+            '/builds/6\?' { return @{ Status = 200; Text = '{"status":"inProgress"}' } }
+            '/builds/7\?' { return @{ Status = 200; Text = '{"status":"inProgress"}' } }
+        }
+        return @{ Status = 403; Text = 'stub rejection' }
+    }
+}
+$env:SYSTEM_ACCESSTOKEN = 'stub-token'
+$env:SYSTEM_COLLECTIONURI = 'https://dev.azure.com/org/'
+try {
+    $global:Calls.Clear()
+    Remove-LeftoverAzureResourceGroups -Prefix 'run-' -WarningVariable RunWarnings -WarningAction SilentlyContinue | Out-Null
+    $Deleted = @($Calls | ?{ $_ -match '^group delete --name (\S+)' } | %{ ($_ -split ' ')[3] } | Sort-Object)
+    $Queried = @($Calls | ?{ $_ -match '^GET ' })
+    $ExpectedDeleted = 'run-completed,run-deleted,run-other-host,run-other-org,run-running-too-old,run-unreadable'
+    Assert (($Deleted -join ',') -eq $ExpectedDeleted) "with run checks, deleted '$($Deleted -join ',')', expected '$ExpectedDeleted'."
+    $ExpectedQueries = @(1..5 | %{ "GET https://dev.azure.com/org/project/_apis/build/builds/$($_)?api-version=7.1 Bearer stub-token" }) +
+        'GET https://dev.azure.com/org/SDK%20Tests/_apis/build/builds/7?api-version=7.1 Bearer stub-token'
+    Assert ((@($Queried | Sort-Object) -join "`n") -eq (@($ExpectedQueries | Sort-Object) -join "`n")) "expected only runs of the job's collection to be queried with SYSTEM_ACCESSTOKEN, the project escaped; got '$($Queried -join "', '")'."
+    foreach ($Unchecked in 'run-unreadable', 'run-other-host', 'run-other-org') {
+        Assert (@($RunWarnings | ?{ "$_" -match $Unchecked }).Count -eq 1) "a run that cannot be checked ($Unchecked) must be warned about."
+    }
+
+    # Without SYSTEM_ACCESSTOKEN no run is queried and groups are deleted by age alone, as before.
+    $env:SYSTEM_ACCESSTOKEN = $null
+    $global:Calls.Clear()
+    Remove-LeftoverAzureResourceGroups -Prefix 'run-' -WarningVariable RunWarnings -WarningAction SilentlyContinue | Out-Null
+    $Deleted = @($Calls | ?{ $_ -match '^group delete --name (\S+)' } | %{ ($_ -split ' ')[3] })
+    Assert ($Deleted.Count -eq $global:RunGroups.Count -and @($Calls | ?{ $_ -match '^GET ' }).Count -eq 0) "without SYSTEM_ACCESSTOKEN, expected all $($global:RunGroups.Count) groups deleted and no run queried; deleted '$($Deleted -join ',')'."
+    Assert (@($RunWarnings | ?{ "$_" -match 'SYSTEM_ACCESSTOKEN' }).Count -eq 1) "a missing SYSTEM_ACCESSTOKEN must be warned about once."
+} finally {
+    $env:SYSTEM_ACCESSTOKEN = $null
+    $env:SYSTEM_COLLECTIONURI = $null
+}
+
 # -Wait: ci-old is still deleting at the first check and gone at the second; ci-not-permanent's
 # deletion failed, so it is listed again as 'Succeeded'.
 & (Get-Module AzIotSdkTest) { $script:DeletionPollSeconds = 0 }
