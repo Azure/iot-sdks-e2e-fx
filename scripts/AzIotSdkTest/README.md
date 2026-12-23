@@ -153,7 +153,7 @@ any of the `-Prefix` values that are older than `-MinimumAgeHours`, as the sched
 [`steps-cleanup-leftover-resources.yaml`](../../vsts/templates/steps-cleanup-leftover-resources.yaml)
 does.
 A group is kept while the Azure DevOps run that created it is still queued or running,
-up to `-InFlightMaximumAgeHours`; checking the run needs `SYSTEM_ACCESSTOKEN`.
+up to `-InFlightMaximumAgeHours`; checking the run needs `SYSTEM_ACCESSTOKEN` and `SYSTEM_COLLECTIONURI`, and only runs of that collection are checked.
 
 ```powershell
 Remove-LeftoverAzureResourceGroups -Prefix <prefix>[, <prefix>...] [-MinimumAgeHours 3] [-InFlightMaximumAgeHours 24] `

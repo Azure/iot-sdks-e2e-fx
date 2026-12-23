@@ -68,7 +68,11 @@ $global:RunGroups = @(
     @{ name = 'run-completed'; id = '/rg/run-completed'; createdOn = $FiveHoursAgo; runUrl = "${Run}3" },
     @{ name = 'run-deleted'; id = '/rg/run-deleted'; createdOn = $FiveHoursAgo; runUrl = "${Run}4" },
     @{ name = 'run-unreadable'; id = '/rg/run-unreadable'; createdOn = $FiveHoursAgo; runUrl = "${Run}5" },
-    @{ name = 'run-running-too-old'; id = '/rg/run-running-too-old'; createdOn = $Old; runUrl = "${Run}6" }
+    @{ name = 'run-running-too-old'; id = '/rg/run-running-too-old'; createdOn = $Old; runUrl = "${Run}6" },
+    # The token is only sent to this job's collection, and a project name may contain a space.
+    @{ name = 'run-space'; id = '/rg/run-space'; createdOn = $FiveHoursAgo; runUrl = 'https://dev.azure.com/org/SDK Tests/_build/results?buildId=7' },
+    @{ name = 'run-other-host'; id = '/rg/run-other-host'; createdOn = $FiveHoursAgo; runUrl = 'https://collector.example/org/project/_build/results?buildId=1' },
+    @{ name = 'run-other-org'; id = '/rg/run-other-org'; createdOn = $FiveHoursAgo; runUrl = 'https://dev.azure.com/orgx/project/_build/results?buildId=1' }
 )
 function global:az {
     $Joined = @($args | %{ "$_" }) -join ' '
@@ -86,29 +90,37 @@ function global:az {
             '/builds/3\?' { return @{ Status = 200; Text = '{"status":"completed"}' } }
             '/builds/4\?' { return @{ Status = 404; Text = '' } }
             '/builds/6\?' { return @{ Status = 200; Text = '{"status":"inProgress"}' } }
+            '/builds/7\?' { return @{ Status = 200; Text = '{"status":"inProgress"}' } }
         }
         return @{ Status = 403; Text = 'stub rejection' }
     }
 }
 $env:SYSTEM_ACCESSTOKEN = 'stub-token'
+$env:SYSTEM_COLLECTIONURI = 'https://dev.azure.com/org/'
 try {
     $global:Calls.Clear()
     Remove-LeftoverAzureResourceGroups -Prefix 'run-' -WarningVariable RunWarnings -WarningAction SilentlyContinue | Out-Null
     $Deleted = @($Calls | ?{ $_ -match '^group delete --name (\S+)' } | %{ ($_ -split ' ')[3] } | Sort-Object)
     $Queried = @($Calls | ?{ $_ -match '^GET ' })
-    Assert (($Deleted -join ',') -eq 'run-completed,run-deleted,run-running-too-old,run-unreadable') "with run checks, deleted '$($Deleted -join ',')', expected 'run-completed,run-deleted,run-running-too-old,run-unreadable'."
-    Assert ($Queried.Count -eq 5 -and @($Queried | ?{ $_ -notmatch '^GET https://dev\.azure\.com/org/project/_apis/build/builds/[1-5]\?api-version=7\.1 Bearer stub-token$' }).Count -eq 0) "expected the 5 groups within -InFlightMaximumAgeHours to query their run with SYSTEM_ACCESSTOKEN; got '$($Queried -join "', '")'."
-    Assert (@($RunWarnings | ?{ "$_" -match 'run-unreadable' }).Count -eq 1) "a run that cannot be checked must be warned about."
+    $ExpectedDeleted = 'run-completed,run-deleted,run-other-host,run-other-org,run-running-too-old,run-unreadable'
+    Assert (($Deleted -join ',') -eq $ExpectedDeleted) "with run checks, deleted '$($Deleted -join ',')', expected '$ExpectedDeleted'."
+    $ExpectedQueries = @(1..5 | %{ "GET https://dev.azure.com/org/project/_apis/build/builds/$($_)?api-version=7.1 Bearer stub-token" }) +
+        'GET https://dev.azure.com/org/SDK%20Tests/_apis/build/builds/7?api-version=7.1 Bearer stub-token'
+    Assert ((@($Queried | Sort-Object) -join "`n") -eq (@($ExpectedQueries | Sort-Object) -join "`n")) "expected only runs of the job's collection to be queried with SYSTEM_ACCESSTOKEN, the project escaped; got '$($Queried -join "', '")'."
+    foreach ($Unchecked in 'run-unreadable', 'run-other-host', 'run-other-org') {
+        Assert (@($RunWarnings | ?{ "$_" -match $Unchecked }).Count -eq 1) "a run that cannot be checked ($Unchecked) must be warned about."
+    }
 
     # Without SYSTEM_ACCESSTOKEN no run is queried and groups are deleted by age alone, as before.
     $env:SYSTEM_ACCESSTOKEN = $null
     $global:Calls.Clear()
     Remove-LeftoverAzureResourceGroups -Prefix 'run-' -WarningVariable RunWarnings -WarningAction SilentlyContinue | Out-Null
     $Deleted = @($Calls | ?{ $_ -match '^group delete --name (\S+)' } | %{ ($_ -split ' ')[3] })
-    Assert ($Deleted.Count -eq 6 -and @($Calls | ?{ $_ -match '^GET ' }).Count -eq 0) "without SYSTEM_ACCESSTOKEN, expected all 6 groups deleted and no run queried; deleted '$($Deleted -join ',')'."
+    Assert ($Deleted.Count -eq $global:RunGroups.Count -and @($Calls | ?{ $_ -match '^GET ' }).Count -eq 0) "without SYSTEM_ACCESSTOKEN, expected all $($global:RunGroups.Count) groups deleted and no run queried; deleted '$($Deleted -join ',')'."
     Assert (@($RunWarnings | ?{ "$_" -match 'SYSTEM_ACCESSTOKEN' }).Count -eq 1) "a missing SYSTEM_ACCESSTOKEN must be warned about once."
 } finally {
     $env:SYSTEM_ACCESSTOKEN = $null
+    $env:SYSTEM_COLLECTIONURI = $null
 }
 
 # -Wait: ci-old is still deleting at the first check and gone at the second; ci-not-permanent's
