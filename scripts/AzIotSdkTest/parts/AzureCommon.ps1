@@ -11,8 +11,27 @@ function Install-AzureIotCliExtension {
 
     if ($null -eq $Extension) {
         Write-Host "Installing Azure IoT extension $($script:AzureIotCliExtensionVersion)."
-        az extension add --source $script:AzureIotCliExtensionSource --yes --only-show-errors | Out-Null
-        Stop-OnError -Step "Install Azure IoT extension"
+        # Downloaded here rather than by az, whose downloader neither retries nor times out, so a
+        # github.com outage of up to ~15 minutes is ridden out.
+        $Download = Invoke-ServiceRestRequest -Method GET -Uri $script:AzureIotCliExtensionSource -MaxAttempts 30 -Deadline (Get-Date).AddMinutes(15)
+        if ($Download.Status -ne 200) {
+            Write-Host "Download of $($script:AzureIotCliExtensionSource) failed: HTTP $($Download.Status) $($Download.Text)"
+            $global:LASTEXITCODE = 1
+            Stop-OnError -Step "Download Azure IoT extension"
+        }
+        $WheelDirectory = Join-Path ([IO.Path]::GetTempPath()) ("azure-iot-wheel-" + [Guid]::NewGuid().ToString('N'))
+        try {
+            New-Item -ItemType Directory -Path $WheelDirectory -Force | Out-Null
+            # az reads the extension name and version from the wheel's file name.
+            $WheelPath = Join-Path $WheelDirectory ([uri]$script:AzureIotCliExtensionSource).Segments[-1]
+            [IO.File]::WriteAllBytes($WheelPath, $Download.Bytes)
+            # pip still fetches the dependencies from PyPI; az reports its failures only as this.
+            Invoke-WithRetry -Step "Install Azure IoT extension" -RetryOnPattern 'Pip failed with status code' -MaxAttempts 3 -Command {
+                az extension add --source $WheelPath --yes --only-show-errors | Out-Null
+            }
+        } finally {
+            Remove-Item -Path $WheelDirectory -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
     # What actually ended up installed. When a provisioning command goes missing,

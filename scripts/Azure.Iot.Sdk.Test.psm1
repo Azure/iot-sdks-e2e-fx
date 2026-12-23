@@ -56,7 +56,38 @@ try {
     $ZipPath = Join-Path $StagingRoot 'package.zip'
     $ZipUri = "https://github.com/Azure/iot-sdks-e2e-fx/archive/$Ref.zip"
 
-    Invoke-WebRequest -Uri $ZipUri -OutFile $ZipPath -UseBasicParsing
+    # github.com outages of ~10 minutes have failed whole pipelines here, so retry network errors,
+    # timeouts, 408, 429 and 5xx for ~15 minutes (delays 30, 60, 120, 240, 480 s); any other status
+    # (e.g. 404 for a missing ref) fails at once. The body is kept in memory and written after the
+    # loop, so a local write failure is not retried. The module is not loaded yet, so its retry
+    # helpers are not available.
+    $Request = @{ Uri = $ZipUri; UseBasicParsing = $true; TimeoutSec = 100 }
+    # -TimeoutSec does not end a response whose body stalls; PowerShell 7.4+ can bound each read.
+    if ((Get-Command Invoke-WebRequest).Parameters.ContainsKey('OperationTimeoutSeconds')) {
+        $Request.OperationTimeoutSeconds = 100
+    }
+    $MaxAttempts = 6
+    $Delay = 30
+    for ($Attempt = 1; ; $Attempt++) {
+        try {
+            $Response = Invoke-WebRequest @Request
+            break
+        } catch {
+            $Status = 0
+            if ($_.Exception.PSObject.Properties['Response'] -and $_.Exception.Response) {
+                $Status = [int]$_.Exception.Response.StatusCode
+            }
+            $IsTransient = $Status -eq 0 -or $Status -eq 408 -or $Status -eq 429 -or $Status -ge 500
+            if (-not $IsTransient -or $Attempt -ge $MaxAttempts) { throw }
+            Write-Warning "Downloading $ZipUri failed (attempt $Attempt of $MaxAttempts): $($_.Exception.Message). Retrying in $Delay seconds."
+            Start-Sleep -Seconds $Delay
+            $Delay *= 2
+        }
+    }
+    [IO.File]::WriteAllBytes($ZipPath, $Response.RawContentStream.ToArray())
+    # The archive would otherwise stay in memory in this module's scope.
+    Remove-Variable -Name Response
+
     Expand-Archive -Path $ZipPath -DestinationPath $StagingRoot -Force
 
     $Downloaded = Get-ChildItem -Path $StagingRoot -Recurse -Filter 'Import-Parts.ps1' |

@@ -57,8 +57,9 @@ $script:AdrRolePropagationPattern = 'AdrMiNotAuthorized|LinkableResourceNotReady
 # GatewayAuthenticationFailed is a 500 from the ARM-to-RP gateway, not a caller auth failure.
 $script:ArmServerErrorPattern = 'Service ?Unavailable|Gateway ?Timeout|Bad ?Gateway|Internal ?Server ?Error|ServerTimeout|ServerBusy|GatewayAuthenticationFailed'
 # The CLI's connection to the service can drop before any answer, e.g. "('Connection aborted.',
-# ConnectionResetError(10054, 'An existing connection was forcibly closed by the remote host'...))".
-$script:ConnectionErrorPattern = 'Connection aborted|ConnectionResetError|RemoteDisconnected|Connection reset by peer|Read timed out'
+# ConnectionResetError(10054, 'An existing connection was forcibly closed by the remote host'...))",
+# or never open, e.g. "Failed to establish a new connection: [WinError 10061] ...".
+$script:ConnectionErrorPattern = 'Connection aborted|ConnectionResetError|RemoteDisconnected|Connection reset by peer|Read timed out|Failed to establish a new connection'
 # ARM and resource providers throttle with 429, sometimes wrapped in another error, e.g. a
 # FailedIdentityOperation carrying "Status: '429'" and "Request is temporarily throttled because
 # tenant ... has issued too many requests". Every retry helper retries it.
